@@ -21,7 +21,9 @@ use crate::settings::{
     DEFAULT_FONT_SIZE, FontStyle, MAX_FONT_SIZE, MAX_LINE_GAP, MAX_ZOOM, MIN_FONT_SIZE,
     MIN_LINE_GAP, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MIN_ZOOM, Settings, save_settings,
 };
-use crate::themes::{THEMES, apply_theme, document_font_id, get_theme, next_theme_key};
+use crate::themes::{
+    THEMES, apply_theme, document_font_id, get_theme, install_system_fonts, next_theme_key,
+};
 
 const RESIZE_MARGIN: f32 = 7.0;
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -169,6 +171,7 @@ impl TxtPadApp {
         let wheel_zoom_bridge = Arc::new(Mutex::new(WheelZoomBridge::default()));
         cc.egui_ctx
             .add_plugin(WheelZoomPlugin::new(Arc::clone(&wheel_zoom_bridge)));
+        install_system_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &settings.theme);
 
         let (watch_tx, watch_rx) = mpsc::channel();

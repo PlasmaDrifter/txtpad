@@ -1,7 +1,14 @@
 //! Built-in color themes and typography helpers for `txtpad`.
 
+use std::fs;
+use std::process::Command;
+use std::sync::Arc;
+
 use eframe::egui::style::CodeVisuals;
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
+    Visuals,
+};
 
 use crate::settings::FontStyle;
 
@@ -59,6 +66,8 @@ impl Theme {
         visuals.hyperlink_color = self.accent;
         visuals.weak_text_color = Some(self.muted);
         visuals.text_options.font_hinting = true;
+        visuals.text_options.color_transfer_function =
+            eframe::epaint::FontColorTransferFunction::Off;
 
         visuals.code = CodeVisuals {
             bg_color: self.surface_alt,
@@ -271,6 +280,61 @@ pub fn document_font_id(font_style: FontStyle, font_size: f32, zoom_factor: f32)
         FontStyle::Sans => FontFamily::Proportional,
     };
     FontId::new(size, family)
+}
+
+/// Resolve a font file path via `fc-match` (with zero hardcoded user paths).
+fn resolve_system_font(pattern: &str) -> Option<Vec<u8>> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(output.stdout).ok()?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    fs::read(trimmed).ok()
+}
+
+/// Install the system default monospace and sans-serif fonts so text matches
+/// native desktop editors (e.g. Noto Sans Mono / Noto Sans on KDE), keeping
+/// `egui`'s built-in fonts as fallbacks.
+pub fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut changed = false;
+
+    if let Some(mono_bytes) = resolve_system_font("monospace:weight=regular") {
+        fonts.font_data.insert(
+            "sys_mono".to_owned(),
+            Arc::new(FontData::from_owned(mono_bytes)),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "sys_mono".to_owned());
+        changed = true;
+    }
+
+    if let Some(sans_bytes) = resolve_system_font("sans:weight=regular") {
+        fonts.font_data.insert(
+            "sys_sans".to_owned(),
+            Arc::new(FontData::from_owned(sans_bytes)),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "sys_sans".to_owned());
+        changed = true;
+    }
+
+    if changed {
+        ctx.set_fonts(fonts);
+    }
 }
 
 /// Apply theme visuals and crisp UI font sizing to the `egui::Context`.
