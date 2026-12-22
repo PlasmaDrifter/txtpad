@@ -7,13 +7,14 @@ A fast, frameless, tabbed plain-text viewer and editor written in Rust with [`ef
 ## Features
 
 - **Frameless Window**: No OS titlebar (`with_decorations(false)`), with an integrated top tab bar, draggable empty header space, double-click to maximize/restore, 8-edge resize zones, `Alt + Left-Drag` window movement, and `F11` fullscreen.
-- **Tabs**: Open multiple files via CLI arguments, `Ctrl+O` multi-select, or drag-and-drop. Includes canonical-path deduplication, middle-click or `x` to close, horizontal tab scrolling, dirty-state dot indicators, and `Ctrl+Tab` / `Ctrl+1..9` navigation.
+- **Tabs**: Open multiple files via CLI arguments, `Ctrl+O` multi-select, or drag-and-drop. Includes canonical-path deduplication (including on `Save As...`), middle-click or `x` / `Ctrl+Shift+W` to close, horizontal tab scrolling, dirty-state dot indicators, and `Ctrl+Tab` / `Ctrl+1..9` navigation.
 - **Editable from Launch**: Normal files (`<= 512 KB`) open directly in edit mode with undo/redo, word wrap toggle, optional pinned line numbers, configurable `Line Gap` (`1.0x`–`2.5x`) and `Scroll` lines per wheel click (`1`–`25`), atomic saves (`Ctrl+S` / `Ctrl+Shift+S`), and unsaved-change modal prompts on tab close and quit.
+- **System Fonts & Lazy Font Picker**: Crisp regular system font rendering (`fc-match` with raw glyph coverage to avoid overly bold dark-mode text), quick `Monospace` / `Sans` / `Serif` presets, and a lazy `Menu -> Font -> Browse Fonts...` modal with search, `Mono` / `All` filtering, live preview, and `Use Preset` reset. Document text uses a dedicated `Doc` font family so UI chrome stays consistent, and only the active document font is loaded at startup.
 - **Large-File Virtualized View**: Files larger than `512 KB` open in a virtualized read-only `ScrollArea::show_rows` renderer for fast scrolling, with an inline banner to opt into editing when needed.
-- **10 Built-In Themes & Dynamic App Icon**: `Dark`, `Midnight`, `Nord`, `Dracula`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Solarized Dark`, `Light`, and `Sepia`. Switching themes (`Ctrl+T` or `Menu -> Theme`) immediately updates both the UI and the runtime window/taskbar icon (`pad-sheet` vector design generated from the active theme palette).
-- **External File Watching**: Uses `notify` to auto-reload clean tabs when modified on disk and displays a non-blocking banner (`Reload from disk` / `Keep local`) when a tab has unsaved edits.
-- **Persistent Settings**: Saved atomically to `$XDG_CONFIG_HOME/txtpad/settings.json` (defaults to `~/.config/txtpad/settings.json`).
-- **Safe Non-UTF-8 Handling**: Opens invalid UTF-8 files with lossy replacement and warns before overwriting the original file as UTF-8.
+- **10 Built-In Themes & Dynamic App Icon**: `Dark`, `Midnight`, `Nord`, `Dracula`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Solarized Dark`, `Light`, and `Sepia`. Switching themes (`Ctrl+T` or `Menu -> Theme`) immediately updates both the UI and the runtime window/taskbar icon (standalone transparent folded-sheet vector generated from the active theme palette).
+- **External File Watching**: Uses `notify` on canonical target parent directories (so symlinks and relative paths are tracked) to auto-reload clean tabs when modified on disk and displays a non-blocking banner (`Reload from disk` / `Keep local`) when a tab has unsaved edits.
+- **Persistent Settings**: Saved atomically to `$XDG_CONFIG_HOME/txtpad/settings.json` (defaults to `~/.config/txtpad/settings.json`), including window geometry, theme, font preset/family, `Line Gap`, and `Scroll` lines. Malformed configs are backed up to `.bak` with a status warning instead of being silently overwritten.
+- **Safe Non-UTF-8 & Symlink Handling**: Opens invalid UTF-8 files with lossy replacement and warns before overwriting the original file as UTF-8 (resuming `Quit -> Save All` after confirmation). Atomic writes refuse to overwrite dangling symlinks.
 
 ## Screenshots
 
