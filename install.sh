@@ -21,7 +21,7 @@ Builds txtpad in release mode, installs the binary to ~/.local/bin, and
 installs the desktop entry and icon.
 
 Options:
-  --no-default   Skip setting txtpad as the default handler for text/plain files
+  --no-default   Skip setting txtpad as the default handler for plain-text files
   -h, --help     Show this help message
 EOF
             exit 0
@@ -58,6 +58,15 @@ fi
 if [ "$SET_DEFAULT" -eq 1 ] && command -v xdg-mime >/dev/null 2>&1; then
     echo "Setting txtpad as default handler for plain-text files..."
     xdg-mime default txtpad.desktop text/plain
+    xdg-mime default txtpad.desktop text/x-log
+    xdg-mime default txtpad.desktop text/x-readme
+    xdg-mime default txtpad.desktop application/x-zerosize
+fi
+
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+    kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 fi
 
 echo "Installation complete."

@@ -7,6 +7,6 @@ Icon=txtpad
 Terminal=false
 Type=Application
 Categories=Utility;TextEditor;
-MimeType=text/plain;
+MimeType=text/plain;text/x-log;text/x-readme;application/x-zerosize;
 StartupNotify=true
 StartupWMClass=txtpad
