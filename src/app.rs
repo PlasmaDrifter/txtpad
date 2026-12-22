@@ -562,7 +562,11 @@ impl TxtPadApp {
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::C)) {
             self.copy_all_active(ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::W) || i.consume_key(cmd, Key::Q)) {
+        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::W))
+            && let Some(doc) = self.tabs.get(self.active_tab)
+        {
+            self.request_close_tab(doc.id);
+        } else if ctx.input_mut(|i| i.consume_key(cmd, Key::W) || i.consume_key(cmd, Key::Q)) {
             self.request_quit(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::Tab)) {
@@ -707,6 +711,7 @@ impl TxtPadApp {
         let mut actions = Vec::new();
         let active_tab = self.active_tab;
         let has_active = self.tabs.get(active_tab).is_some();
+        let active_tab_id = self.tabs.get(active_tab).map(|d| d.id);
         let active_dirty = self.tabs.get(active_tab).is_some_and(|d| d.dirty);
         let active_has_path = self.tabs.get(active_tab).is_some_and(|d| d.path.is_some());
         let word_wrap = self.settings.word_wrap;
@@ -787,6 +792,7 @@ impl TxtPadApp {
                                 ui,
                                 MenuSnapshot {
                                     has_active,
+                                    active_tab_id,
                                     active_dirty,
                                     active_has_path,
                                     word_wrap,
@@ -1350,6 +1356,7 @@ impl eframe::App for TxtPadApp {
 
 struct MenuSnapshot<'a> {
     has_active: bool,
+    active_tab_id: Option<u64>,
     active_dirty: bool,
     active_has_path: bool,
     word_wrap: bool,
@@ -1540,6 +1547,12 @@ fn draw_menu(ui: &mut egui::Ui, s: MenuSnapshot<'_>, actions: &mut Vec<TopBarAct
             actions.push(TopBarAction::CopyAll);
             ui.close();
         }
+        if let Some(tab_id) = s.active_tab_id
+            && menu_action_row(ui, MENU_WIDTH, "Close Tab", "Ctrl+Shift+W", true, theme)
+        {
+            actions.push(TopBarAction::CloseTab(tab_id));
+            ui.close();
+        }
     }
 
     menu_separator(ui, MENU_WIDTH, theme);
@@ -1633,6 +1646,13 @@ fn draw_menu(ui: &mut egui::Ui, s: MenuSnapshot<'_>, actions: &mut Vec<TopBarAct
             }
         }
     });
+
+    menu_separator(ui, MENU_WIDTH, theme);
+
+    if menu_action_row(ui, MENU_WIDTH, "Quit", "Ctrl+W", true, theme) {
+        actions.push(TopBarAction::RequestQuit);
+        ui.close();
+    }
 }
 
 fn draw_tab_item(
