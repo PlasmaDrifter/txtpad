@@ -93,8 +93,7 @@ To also remove saved settings (`~/.config/txtpad`):
 | `Ctrl+N` | New untitled tab |
 | `Ctrl+O` | Open file(s) in new tab(s) |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
-| `Ctrl+W` | Close active tab (prompts if modified) |
-| `Ctrl+Q` | Quit (prompts if any tab is modified) |
+| `Ctrl+W` / `Ctrl+Q` | Quit (prompts if any tab is modified) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+1` .. `Ctrl+9` | Switch to tab N |
 | `Ctrl+T` | Cycle theme |

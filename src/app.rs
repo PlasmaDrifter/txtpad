@@ -559,12 +559,7 @@ impl TxtPadApp {
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::C)) {
             self.copy_all_active(ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::W))
-            && let Some(doc) = self.tabs.get(self.active_tab)
-        {
-            self.request_close_tab(doc.id);
-        }
-        if ctx.input_mut(|i| i.consume_key(cmd, Key::Q)) {
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::W) || i.consume_key(cmd, Key::Q)) {
             self.request_quit(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::Tab)) {
@@ -2275,7 +2270,7 @@ fn draw_shortcut_grid(ui: &mut egui::Ui, theme: crate::themes::Theme) {
     let rows = [
         ("Ctrl+N", "New tab", "Ctrl+O", "Open file"),
         ("Ctrl+S", "Save", "Ctrl+T", "Next theme"),
-        ("Ctrl+W", "Close tab", "Ctrl+Wheel", "Zoom"),
+        ("Ctrl+W", "Quit", "Ctrl+Wheel", "Zoom"),
     ];
     let col_w = 152.0_f32;
     let col_gap = 20.0_f32;
