@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=txtpad
+GenericName=Text Editor
+Comment=Fast, frameless, tabbed plain-text viewer and editor
+Exec=txtpad %F
+Icon=txtpad
+Terminal=false
+Type=Application
+Categories=Utility;TextEditor;
+MimeType=text/plain;
+StartupNotify=true
+StartupWMClass=txtpad

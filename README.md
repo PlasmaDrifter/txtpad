@@ -1,0 +1,102 @@
+# txtpad
+
+A fast, frameless, tabbed plain-text viewer and editor written in Rust with [`eframe`](https://crates.io/crates/eframe) (`egui` + OpenGL `glow`).
+
+`txtpad` opens directly into a clean, editable buffer for everyday text files, logs, and notes with zero browser-engine overhead, while switching to a virtualized read-only viewport for very large files so scrolling stays smooth.
+
+## Features
+
+- **Frameless Window**: No OS titlebar (`with_decorations(false)`), with an integrated top tab bar, draggable empty header space, double-click to maximize/restore, 8-edge resize zones, `Alt + Left-Drag` window movement, and `F11` fullscreen.
+- **Tabs**: Open multiple files via CLI arguments, `Ctrl+O` multi-select, or drag-and-drop. Includes canonical-path deduplication, middle-click or `x` to close, horizontal tab scrolling, dirty-state dot indicators, and `Ctrl+Tab` / `Ctrl+1..9` navigation.
+- **Editable from Launch**: Normal files (`<= 512 KB`) open directly in edit mode with undo/redo, word wrap toggle, optional line numbers, atomic saves (`Ctrl+S` / `Ctrl+Shift+S`), and unsaved-change modal prompts on tab close and quit.
+- **Large-File Virtualized View**: Files larger than `512 KB` open in a virtualized read-only `ScrollArea::show_rows` renderer for fast scrolling, with an inline banner to opt into editing when needed.
+- **10 Built-In Themes & Dynamic App Icon**: `Dark`, `Midnight`, `Nord`, `Dracula`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Solarized Dark`, `Light`, and `Sepia`. Switching themes (`Ctrl+T` or `Menu -> Theme`) immediately updates both the UI and the runtime window/taskbar icon (`pad-sheet` vector design generated from the active theme palette).
+- **External File Watching**: Uses `notify` to auto-reload clean tabs when modified on disk and displays a non-blocking banner (`Reload from disk` / `Keep local`) when a tab has unsaved edits.
+- **Persistent Settings**: Saved atomically to `$XDG_CONFIG_HOME/txtpad/settings.json` (defaults to `~/.config/txtpad/settings.json`).
+- **Safe Non-UTF-8 Handling**: Opens invalid UTF-8 files with lossy replacement and warns before overwriting the original file as UTF-8.
+
+## Screenshots
+
+### Opening Screen (Gruvbox Dark)
+
+![txtpad Opening Screen](assets/screenshots/empty-state.png)
+
+### Multiple Tabs & Line Numbers (Gruvbox Dark)
+
+![txtpad Gruvbox Dark Tabs](assets/screenshots/gruvbox-tabs.png)
+
+### Nord Theme
+
+![txtpad Nord Theme](assets/screenshots/nord-theme.png)
+
+### Sepia Theme
+
+![txtpad Sepia Theme](assets/screenshots/sepia-theme.png)
+
+## Display Backend Note (XWayland vs. Native Wayland)
+
+Both `wayland` and `x11` backends are compiled in. When an X11/XWayland `DISPLAY` is available and `TXTPAD_WAYLAND` is not set, `txtpad` starts on XWayland so file drag-and-drop works (`winit 0.30.13` does not implement `DroppedFile` on its Wayland backend).
+
+To run on native Wayland instead:
+
+```bash
+TXTPAD_WAYLAND=1 txtpad path/to/file.txt
+```
+
+## Installation (Linux)
+
+### Quick Install Script
+
+Builds the release binary, installs `txtpad` to `~/.local/bin/txtpad`, installs the SVG icon and `.desktop` menu entry (`Utilities`), and optionally sets it as the default `text/plain` handler:
+
+```bash
+git clone https://github.com/PlasmaDrifter/txtpad.git
+cd txtpad
+./install.sh
+```
+
+Skip changing your default `text/plain` association with:
+
+```bash
+./install.sh --no-default
+```
+
+### Build Manually
+
+Requires a Rust toolchain (`cargo`):
+
+```bash
+cargo build --release
+./target/release/txtpad file1.txt file2.txt
+```
+
+## Uninstallation
+
+```bash
+./uninstall.sh
+```
+
+To also remove saved settings (`~/.config/txtpad`):
+
+```bash
+./uninstall.sh --purge
+```
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+N` | New untitled tab |
+| `Ctrl+O` | Open file(s) in new tab(s) |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+W` | Close active tab (prompts if modified) |
+| `Ctrl+Q` | Quit (prompts if any tab is modified) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+1` .. `Ctrl+9` | Switch to tab N |
+| `Ctrl+T` | Cycle theme |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
+| `Ctrl + Wheel` | Zoom in / out |
+| `Ctrl+]` / `Ctrl+[` | Increase / decrease base font size |
+| `Ctrl+Shift+C` | Copy full active file contents |
+| `Alt + Left-Drag` | Move window anywhere |
+| `F11` | Toggle fullscreen |
