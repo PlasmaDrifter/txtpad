@@ -1063,7 +1063,7 @@ impl TxtPadApp {
         }
         let flash = self.status_msg.as_ref().map(|(m, _)| m.clone());
         let ctx_for_cursor = ui.ctx().clone();
-        let info = self.tabs.get_mut(self.active_tab).map(|doc| {
+        let active_meta = self.tabs.get_mut(self.active_tab).map(|doc| {
             let lines = doc.line_count();
             let stats = doc.ensure_stats();
             let size = format_byte_size(doc.content.len());
@@ -1072,8 +1072,8 @@ impl TxtPadApp {
             } else {
                 "UTF-8"
             };
-            let cursor_label = if doc.use_virtualized_view() {
-                String::new()
+            let cursor = if doc.use_virtualized_view() {
+                None
             } else {
                 let editor_id = egui::Id::unique(("txtpad_editor", doc.id));
                 let (ln, col) = TextEdit::load_state(&ctx_for_cursor, editor_id)
@@ -1086,20 +1086,26 @@ impl TxtPadApp {
                         )
                     })
                     .unwrap_or((1, 1));
-                format!("Ln {ln}, Col {col}   ")
+                Some(format!("Ln {ln}, Col {col}"))
             };
-            let dirty = if doc.dirty { "  Modified" } else { "" };
-            let large = if doc.use_virtualized_view() {
-                "  Read-only"
-            } else {
-                ""
+            let state_label = match (doc.use_virtualized_view(), doc.dirty) {
+                (true, true) => Some("Read-only, Modified"),
+                (true, false) => Some("Read-only"),
+                (false, true) => Some("Modified"),
+                (false, false) => None,
             };
-            format!(
-                "{cursor_label}{lines} lines   {} words   {} chars   {size}   {enc}{large}{dirty}",
-                stats.words, stats.chars
+            (
+                cursor,
+                lines,
+                stats.words,
+                stats.chars,
+                size,
+                enc,
+                state_label,
             )
         });
         let zoom_pct = (self.settings.zoom_factor * 100.0).round() as u32;
+        let theme_label = theme.label;
 
         egui::Panel::bottom("txtpad_status_bar")
             .exact_size(STATUS_BAR_HEIGHT)
@@ -1110,23 +1116,59 @@ impl TxtPadApp {
                     .stroke(Stroke::new(1.0, theme.border)),
             )
             .show(ui, |ui| {
+                let bar_w = ui.available_width();
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(msg) = flash {
                         ui.label(RichText::new(msg).small().color(theme.accent));
-                    } else if let Some(text) = info {
-                        ui.label(RichText::new(text).small().color(theme.muted));
+                    } else if let Some((cursor, lines, words, chars, size, enc, state_label)) =
+                        active_meta
+                    {
+                        let show_word_char = bar_w >= 640.0;
+                        let show_file_meta = bar_w >= 520.0;
+                        let mut wrote_any = false;
+                        if let Some(pos) = cursor {
+                            ui.label(RichText::new(pos).small().color(theme.muted));
+                            wrote_any = true;
+                        }
+                        if wrote_any {
+                            draw_status_sep(ui, theme);
+                        }
+                        let counts = if show_word_char {
+                            format!("{lines} lines  {words} words  {chars} chars")
+                        } else {
+                            format!("{lines} lines")
+                        };
+                        ui.label(RichText::new(counts).small().color(theme.muted));
+                        if show_file_meta {
+                            draw_status_sep(ui, theme);
+                            ui.label(
+                                RichText::new(format!("{size}  {enc}"))
+                                    .small()
+                                    .color(theme.muted),
+                            );
+                        }
+                        if let Some(state) = state_label {
+                            draw_status_sep(ui, theme);
+                            let state_color = if state.contains("Modified") {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            };
+                            ui.label(RichText::new(state).small().color(state_color));
+                        }
                     } else {
                         ui.label(RichText::new("No file open").small().color(theme.muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
-                            RichText::new(format!(
-                                "{}   {zoom_pct}%",
-                                get_theme(&self.settings.theme).label
-                            ))
-                            .small()
-                            .color(theme.muted),
+                            RichText::new(format!("{zoom_pct}%"))
+                                .small()
+                                .color(theme.muted),
                         );
+                        draw_status_sep(ui, theme);
+                        ui.label(RichText::new(theme_label).small().color(theme.muted));
                     });
                 });
             });
@@ -1458,12 +1500,14 @@ impl TxtPadApp {
             .stroke(Stroke::new(1.0, theme.border))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                let input_w = (ui.available_width() - 290.0).clamp(130.0, 240.0);
+                let ctrl_h = 26.0;
                 ui.horizontal(|ui| {
-                    let find_resp = ui.add(
+                    let find_resp = ui.add_sized(
+                        Vec2::new(input_w, ctrl_h),
                         TextEdit::singleline(&mut self.find.query)
                             .id(egui::Id::unique("txtpad_find_input"))
-                            .hint_text("Find...")
-                            .desired_width(210.0),
+                            .hint_text("Find..."),
                     );
                     if self.find.focus_find {
                         find_resp.request_focus();
@@ -1485,7 +1529,7 @@ impl TxtPadApp {
                     if styled_button(
                         ui,
                         "Aa",
-                        Vec2::new(28.0, 24.0),
+                        Vec2::new(30.0, ctrl_h),
                         filter_pill_style(self.find.case_sensitive, theme),
                     )
                     .on_hover_text("Match case")
@@ -1498,7 +1542,7 @@ impl TxtPadApp {
                     if styled_button(
                         ui,
                         "<",
-                        Vec2::new(24.0, 24.0),
+                        Vec2::new(26.0, ctrl_h),
                         filter_pill_style(false, theme),
                     )
                     .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
@@ -1509,7 +1553,7 @@ impl TxtPadApp {
                     if styled_button(
                         ui,
                         ">",
-                        Vec2::new(24.0, 24.0),
+                        Vec2::new(26.0, ctrl_h),
                         filter_pill_style(false, theme),
                     )
                     .on_hover_text("Next match (Enter / F3)")
@@ -1525,9 +1569,15 @@ impl TxtPadApp {
                     } else {
                         format!("{} / {}", self.find.current + 1, self.find.matches.len())
                     };
-                    if !count_text.is_empty() {
-                        ui.label(RichText::new(count_text).small().color(theme.muted));
-                    }
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(72.0, ctrl_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if !count_text.is_empty() {
+                                ui.label(RichText::new(count_text).small().color(theme.muted));
+                            }
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if window_control_button(
@@ -1544,7 +1594,7 @@ impl TxtPadApp {
                         if styled_button(
                             ui,
                             "Replace",
-                            Vec2::new(62.0, 24.0),
+                            Vec2::new(66.0, ctrl_h),
                             filter_pill_style(self.find.show_replace, theme),
                         )
                         .on_hover_text("Toggle Replace row (Ctrl+H)")
@@ -1560,11 +1610,11 @@ impl TxtPadApp {
 
                 if self.find.show_replace {
                     ui.horizontal(|ui| {
-                        let repl_resp = ui.add(
+                        let repl_resp = ui.add_sized(
+                            Vec2::new(input_w, ctrl_h),
                             TextEdit::singleline(&mut self.find.replace)
                                 .id(egui::Id::unique("txtpad_replace_input"))
-                                .hint_text("Replace with...")
-                                .desired_width(210.0),
+                                .hint_text("Replace with..."),
                         );
                         if self.find.focus_replace {
                             repl_resp.request_focus();
@@ -1576,15 +1626,25 @@ impl TxtPadApp {
                             do_replace = true;
                         }
                         let can_replace = !is_readonly && !self.find.matches.is_empty();
-                        if ui
-                            .add_enabled(can_replace, egui::Button::new("Replace"))
-                            .clicked()
+                        if styled_button_enabled(
+                            ui,
+                            "Replace",
+                            Vec2::new(68.0, ctrl_h),
+                            filter_pill_style(false, theme),
+                            can_replace,
+                        )
+                        .clicked()
                         {
                             do_replace = true;
                         }
-                        if ui
-                            .add_enabled(can_replace, egui::Button::new("Replace All"))
-                            .clicked()
+                        if styled_button_enabled(
+                            ui,
+                            "Replace All",
+                            Vec2::new(84.0, ctrl_h),
+                            filter_pill_style(false, theme),
+                            can_replace,
+                        )
+                        .clicked()
                         {
                             do_replace_all = true;
                         }
@@ -1653,6 +1713,7 @@ impl TxtPadApp {
         let mut submit = false;
         let mut cancel = false;
 
+        let can_submit = matches!(parsed, Ok(Some(_)));
         let modal_resp = egui::Modal::new(egui::Id::unique("txtpad_goto_line_modal"))
             .backdrop_color(scrim)
             .frame(frame)
@@ -1660,12 +1721,26 @@ impl TxtPadApp {
                 ui.set_width(card_width);
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-                ui.label(
-                    RichText::new("Go to Line")
-                        .size(16.0)
-                        .strong()
-                        .color(theme.text),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Go to Line")
+                            .size(16.0)
+                            .strong()
+                            .color(theme.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::Close,
+                            theme.text,
+                            theme.accent,
+                        )
+                        .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("Line number (1 to {total_lines}):"))
@@ -1684,7 +1759,9 @@ impl TxtPadApp {
                     resp.request_focus();
                     self.focus_goto = false;
                 }
-                if resp.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                if resp.has_focus()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                    && can_submit
                 {
                     submit = true;
                 }
@@ -1699,13 +1776,18 @@ impl TxtPadApp {
                 }
 
                 ui.add_space(12.0);
+                let div_w = ui.available_width();
+                let (div_rect, _) = ui.allocate_exact_size(Vec2::new(div_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(div_rect, 0.0, theme.border);
+                ui.add_space(10.0);
+
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let primary_fg = contrast_text(theme.accent);
-                        if styled_button(
+                        if modal_button_enabled(
                             ui,
                             "Go",
-                            Vec2::new(68.0, 30.0),
                             ModalButtonStyle {
                                 fill: theme.accent,
                                 hover_fill: theme.accent.linear_multiply(0.88),
@@ -1714,15 +1796,15 @@ impl TxtPadApp {
                                 stroke: Stroke::NONE,
                                 strong: true,
                             },
+                            can_submit,
                         )
                         .clicked()
                         {
                             submit = true;
                         }
-                        if styled_button(
+                        if modal_button(
                             ui,
                             "Cancel",
-                            Vec2::new(72.0, 30.0),
                             ModalButtonStyle {
                                 fill: theme.surface_alt,
                                 hover_fill: theme.border,
@@ -2388,7 +2470,7 @@ struct MenuSnapshot<'a> {
     theme: crate::themes::Theme,
 }
 
-const MENU_WIDTH: f32 = 216.0;
+const MENU_WIDTH: f32 = 224.0;
 const SUBMENU_WIDTH: f32 = 168.0;
 const MENU_ROW_HEIGHT: f32 = 26.0;
 const MENU_GUTTER_WIDTH: f32 = 20.0;
@@ -2745,7 +2827,7 @@ fn draw_tab_item(
     is_active: bool,
     theme: crate::themes::Theme,
 ) -> (egui::Response, bool) {
-    let display = truncate_title(title, 24);
+    let display = truncate_title_middle(title, 24);
     let font = FontId::new(12.5, egui::FontFamily::Proportional);
     let text_galley = ui.painter().layout_no_wrap(
         display,
@@ -2753,7 +2835,7 @@ fn draw_tab_item(
         if is_active { theme.text } else { theme.muted },
     );
     let dot_space = if dirty { 10.0 } else { 0.0 };
-    let close_space = 18.0;
+    let close_space = 20.0;
     let width = (text_galley.size().x + dot_space + close_space + 18.0).clamp(72.0, 210.0);
     let size = Vec2::new(width, 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -2795,19 +2877,35 @@ fn draw_tab_item(
         text_x += dot_space;
     }
 
+    let text_clip = Rect::from_min_max(
+        Pos2::new(text_x, rect.min.y),
+        Pos2::new((rect.max.x - close_space - 2.0).max(text_x), rect.max.y),
+    );
     let text_y = rect.center().y - text_galley.size().y * 0.5;
-    ui.painter()
-        .galley(Pos2::new(text_x, text_y), text_galley, theme.text);
+    ui.painter().with_clip_rect(text_clip).galley(
+        Pos2::new(text_x, text_y),
+        text_galley,
+        theme.text,
+    );
 
     let close_rect = Rect::from_center_size(
         Pos2::new(rect.max.x - 11.0, rect.center().y),
-        Vec2::splat(14.0),
+        Vec2::splat(16.0),
     );
     let close_resp = ui.interact(
         close_rect,
         ui.scope_id().with(("tab_close", tab_id)),
         Sense::click(),
     );
+    if close_resp.hovered() {
+        let hover_bg = if is_active {
+            theme.surface_alt
+        } else {
+            theme.border.linear_multiply(0.6)
+        };
+        ui.painter()
+            .rect_filled(close_rect, CornerRadius::same(4), hover_bg);
+    }
     let close_color = if close_resp.hovered() {
         theme.text
     } else {
@@ -2834,6 +2932,60 @@ fn draw_tab_item(
         response,
         close_resp.clicked() || close_resp.middle_clicked(),
     )
+}
+
+fn draw_status_sep(ui: &mut egui::Ui, theme: crate::themes::Theme) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 12.0), Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [
+            Pos2::new(x, rect.min.y + 1.0),
+            Pos2::new(x, rect.max.y - 1.0),
+        ],
+        Stroke::new(1.0, theme.border),
+    );
+}
+
+fn truncate_title_middle(title: &str, max_chars: usize) -> String {
+    let total = title.chars().count();
+    if total <= max_chars {
+        return title.to_owned();
+    }
+    if max_chars <= 3 {
+        return "...".to_owned();
+    }
+
+    // Preserve short file extensions (1..=8 chars) when present and not a dotfile prefix.
+    if let Some((stem, ext)) = title.rsplit_once('.')
+        && !stem.is_empty()
+    {
+        let ext_chars = ext.chars().count();
+        if (1..=8).contains(&ext_chars) {
+            let ext_suffix_len = ext_chars + 1; // '.' + ext
+            if max_chars > ext_suffix_len + 4 {
+                let stem_budget = max_chars - ext_suffix_len - 3;
+                let prefix_len = (stem_budget * 3).div_ceil(5).max(1);
+                let tail_len = stem_budget.saturating_sub(prefix_len);
+                let prefix: String = stem.chars().take(prefix_len).collect();
+                let tail: String = if tail_len > 0 {
+                    let stem_len = stem.chars().count();
+                    stem.chars()
+                        .skip(stem_len.saturating_sub(tail_len))
+                        .collect()
+                } else {
+                    String::new()
+                };
+                return format!("{prefix}...{tail}.{ext}");
+            }
+        }
+    }
+
+    let keep = max_chars - 3;
+    let prefix_len = (keep * 3).div_ceil(5);
+    let tail_len = keep - prefix_len;
+    let prefix: String = title.chars().take(prefix_len).collect();
+    let tail: String = title.chars().skip(total - tail_len).collect();
+    format!("{prefix}...{tail}")
 }
 
 fn truncate_title(title: &str, max_chars: usize) -> String {
@@ -3369,16 +3521,28 @@ struct ModalButtonStyle {
     strong: bool,
 }
 
-fn styled_button(
+fn styled_button_enabled(
     ui: &mut egui::Ui,
     label: &str,
     size: Vec2,
     style: ModalButtonStyle,
+    enabled: bool,
 ) -> egui::Response {
     let font = FontId::new(13.0, egui::FontFamily::Proportional);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
-    let (bg, fg, border) = if hovered {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && resp.hovered();
+    let (bg, fg, border) = if !enabled {
+        (
+            style.fill.linear_multiply(0.45),
+            style.text.linear_multiply(0.45),
+            Stroke::new(style.stroke.width, style.stroke.color.linear_multiply(0.45)),
+        )
+    } else if hovered {
         let hover_border = if style.stroke == Stroke::NONE {
             Stroke::NONE
         } else {
@@ -3393,7 +3557,7 @@ fn styled_button(
     let center = rect.center();
     ui.painter()
         .text(center, Align2::CENTER_CENTER, label, font.clone(), fg);
-    if style.strong {
+    if style.strong && enabled {
         ui.painter().text(
             Pos2::new(center.x + 0.35, center.y),
             Align2::CENTER_CENTER,
@@ -3405,13 +3569,31 @@ fn styled_button(
     resp
 }
 
-fn modal_button(ui: &mut egui::Ui, label: &str, style: ModalButtonStyle) -> egui::Response {
+fn styled_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    style: ModalButtonStyle,
+) -> egui::Response {
+    styled_button_enabled(ui, label, size, style, true)
+}
+
+fn modal_button_enabled(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: ModalButtonStyle,
+    enabled: bool,
+) -> egui::Response {
     let font = FontId::new(13.0, egui::FontFamily::Proportional);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, style.text);
     let width = (galley.size().x + 24.0).max(74.0);
-    styled_button(ui, label, Vec2::new(width, 30.0), style)
+    styled_button_enabled(ui, label, Vec2::new(width, 30.0), style, enabled)
+}
+
+fn modal_button(ui: &mut egui::Ui, label: &str, style: ModalButtonStyle) -> egui::Response {
+    modal_button_enabled(ui, label, style, true)
 }
 
 struct ModalSpec<'a> {
@@ -3792,6 +3974,26 @@ mod tests {
         let truncated = truncate_title(long, 15);
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), 15);
+    }
+
+    #[test]
+    fn truncate_title_middle_preserves_extension_and_handles_utf8() {
+        assert_eq!(truncate_title_middle("notes.txt", 24), "notes.txt");
+        let long = "quarterly_architecture_review_notes_2026_final.txt";
+        let mid = truncate_title_middle(long, 24);
+        assert!(mid.contains("..."));
+        assert!(mid.ends_with(".txt"));
+        assert_eq!(mid.chars().count(), 24);
+
+        let no_ext = "abcdefghijklmnopqrstuvwxyz123456";
+        let mid_no_ext = truncate_title_middle(no_ext, 16);
+        assert!(mid_no_ext.contains("..."));
+        assert_eq!(mid_no_ext.chars().count(), 16);
+
+        let utf8 = "résumé_café_notes_final_version.md";
+        let mid_utf8 = truncate_title_middle(utf8, 20);
+        assert!(mid_utf8.ends_with(".md"));
+        assert_eq!(mid_utf8.chars().count(), 20);
     }
 
     #[test]
