@@ -33,6 +33,10 @@ A fast, frameless, tabbed plain-text viewer and editor written in Rust with [`ef
 
 ![txtpad Sepia Theme](assets/screenshots/sepia-theme.png)
 
+### Theme-Matched App Icons
+
+![txtpad Theme-Matched App Icons](assets/screenshots/theme-icons.png)
+
 ## Display Backend Note (XWayland vs. Native Wayland)
 
 Both `wayland` and `x11` backends are compiled in. When an X11/XWayland `DISPLAY` is available and `TXTPAD_WAYLAND` is not set, `txtpad` starts on XWayland so file drag-and-drop works (`winit 0.30.13` does not implement `DroppedFile` on its Wayland backend).
