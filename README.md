@@ -10,6 +10,8 @@ A fast, frameless, tabbed plain-text viewer and editor written in Rust with [`ef
 - **Tabs**: Open multiple files via CLI arguments, `Ctrl+O` multi-select, or drag-and-drop. Includes canonical-path deduplication (including on `Save As...`), middle-click or `x` / `Ctrl+Shift+W` to close, horizontal tab scrolling, dirty-state dot indicators, and `Ctrl+Tab` / `Ctrl+1..9` navigation.
 - **Editable from Launch**: Normal files (`<= 512 KB`) open directly in edit mode with undo/redo, word wrap toggle, optional pinned line numbers, configurable `Line Gap` (`1.0x`–`2.5x`) and `Scroll` lines per wheel click (`1`–`25`), atomic saves (`Ctrl+S` / `Ctrl+Shift+S`), and unsaved-change modal prompts on tab close and quit.
 - **System Fonts & Lazy Font Picker**: Crisp regular system font rendering (`fc-match` with raw glyph coverage to avoid overly bold dark-mode text), quick `Monospace` / `Sans` / `Serif` presets, and a lazy `Menu -> Font -> Browse Fonts...` modal with search, `Mono` / `All` filtering, live preview, and `Use Preset` reset. Document text uses a dedicated `Doc` font family so UI chrome stays consistent, and only the active document font is loaded at startup.
+- **Find & Replace and Go to Line**: Inline Find & Replace bar (`Ctrl+F` / `Ctrl+H` / `Ctrl+R`, `F3` / `Shift+F3`) with case-sensitive toggle (`Aa`), match count, active-match highlighting, `Replace`, and `Replace All`, plus a `Go to Line` modal (`Ctrl+G`) that works in both editable and virtualized large-file views.
+- **Status Bar Info**: Displays cursor position (`Ln X, Col Y`), line count, word count, character count, byte size, encoding, read-only/modified state, active theme, and zoom level.
 - **Large-File Virtualized View**: Files larger than `512 KB` open in a virtualized read-only `ScrollArea::show_rows` renderer for fast scrolling, with an inline banner to opt into editing when needed.
 - **10 Built-In Themes & Dynamic App Icon**: `Dark`, `Midnight`, `Nord`, `Dracula`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Solarized Dark`, `Light`, and `Sepia`. Switching themes (`Ctrl+T` or `Menu -> Theme`) immediately updates both the UI and the runtime window/taskbar icon (standalone transparent folded-sheet vector generated from the active theme palette).
 - **External File Watching**: Uses `notify` on canonical target parent directories (so symlinks and relative paths are tracked) to auto-reload clean tabs when modified on disk and displays a non-blocking banner (`Reload from disk` / `Keep local`) when a tab has unsaved edits.
@@ -94,6 +96,10 @@ To also remove saved settings (`~/.config/txtpad`):
 | `Ctrl+N` | New untitled tab |
 | `Ctrl+O` | Open file(s) in new tab(s) |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+F` | Open Find bar |
+| `Ctrl+H` / `Ctrl+R` | Open Find & Replace bar |
+| `F3` / `Shift+F3` | Next / previous match (while Find bar is open) |
+| `Ctrl+G` | Go to line |
 | `Ctrl+Shift+W` | Close active tab (prompts if modified) |
 | `Ctrl+W` / `Ctrl+Q` | Quit (prompts if any tab is modified) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |

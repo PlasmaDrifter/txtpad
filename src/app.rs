@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::text::LayoutJob;
+use eframe::egui::text::{CCursor, CCursorRange, LayoutJob};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, Key, Layout, Margin, Modifiers,
     MouseWheelUnit, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind,
@@ -15,7 +16,10 @@ use eframe::egui::{
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::document::{Document, format_byte_size};
+use crate::document::{
+    Document, byte_offset_to_char_index, char_index_to_line_col, find_all_matches,
+    format_byte_size, line_start_char_index, replace_all_matches,
+};
 use crate::icon::theme_icon_data;
 use crate::settings::{
     DEFAULT_FONT_SIZE, FontStyle, MAX_FONT_SIZE, MAX_LINE_GAP, MAX_SCROLL_LINES, MAX_ZOOM,
@@ -117,11 +121,30 @@ struct PendingLossySave {
     resume_quit: bool,
 }
 
+#[derive(Default)]
+struct FindState {
+    open: bool,
+    show_replace: bool,
+    query: String,
+    replace: String,
+    case_sensitive: bool,
+    matches: Vec<Range<usize>>,
+    current: usize,
+    cached_tab_id: Option<u64>,
+    cached_rev: u64,
+    cached_query: String,
+    cached_case: bool,
+    focus_find: bool,
+    focus_replace: bool,
+    scroll_to_match: bool,
+}
+
 struct CachedGalley {
     text: String,
     wrap_width_bits: u32,
     font_id: FontId,
     font_rev: u64,
+    highlight_rev: u64,
     line_height_bits: u32,
     color: Color32,
     galley: Option<Arc<egui::Galley>>,
@@ -136,6 +159,9 @@ enum TopBarAction {
     SaveAs,
     CopyAll,
     Reload,
+    OpenFind,
+    OpenReplace,
+    OpenGotoLine,
     ToggleWrap,
     ToggleLineNumbers,
     SetFontStyle(FontStyle),
@@ -177,6 +203,14 @@ pub struct TxtPadApp {
     font_search: String,
     font_filter_mono: bool,
     discovered_fonts: Option<Vec<SystemFontEntry>>,
+    find: FindState,
+    show_goto_line: bool,
+    goto_line_input: String,
+    focus_goto: bool,
+    pending_select_chars: Option<(usize, usize)>,
+    pending_scroll_to_cursor: bool,
+    pending_focus_editor: bool,
+    pending_scroll_row: Option<usize>,
     maximized: bool,
     fullscreen: bool,
     theme_dirty: bool,
@@ -228,6 +262,14 @@ impl TxtPadApp {
             font_search: String::new(),
             font_filter_mono: true,
             discovered_fonts: None,
+            find: FindState::default(),
+            show_goto_line: false,
+            goto_line_input: String::new(),
+            focus_goto: false,
+            pending_select_chars: None,
+            pending_scroll_to_cursor: false,
+            pending_focus_editor: false,
+            pending_scroll_row: None,
             maximized: false,
             fullscreen: false,
             theme_dirty: false,
@@ -599,7 +641,8 @@ impl TxtPadApp {
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
         let modal_open = self.pending_close.is_some()
             || self.pending_lossy_save.is_some()
-            || self.show_font_picker;
+            || self.show_font_picker
+            || self.show_goto_line;
 
         // Drain wheel zoom events so buffered steps don't fire when a modal closes.
         let zoom_steps = self
@@ -611,7 +654,9 @@ impl TxtPadApp {
 
         if modal_open {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                if self.show_font_picker {
+                if self.show_goto_line {
+                    self.show_goto_line = false;
+                } else if self.show_font_picker {
                     self.show_font_picker = false;
                 } else if self.pending_lossy_save.is_some() {
                     self.pending_lossy_save = None;
@@ -620,6 +665,11 @@ impl TxtPadApp {
                 }
             }
             return;
+        }
+
+        if self.find.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.find.open = false;
+            self.find.scroll_to_match = false;
         }
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -660,6 +710,22 @@ impl TxtPadApp {
         }
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::C)) {
             self.copy_all_active(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::F)) {
+            self.open_find_bar(ctx, false);
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::H) || i.consume_key(cmd, Key::R)) {
+            self.open_find_bar(ctx, true);
+        }
+        if ctx.input_mut(|i| i.consume_key(cmd, Key::G)) {
+            self.open_goto_line_dialog();
+        }
+        if self.find.open && !self.find.query.is_empty() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+                self.step_find_match(-1);
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+                self.step_find_match(1);
+            }
         }
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::W)) {
             if let Some(doc) = self.tabs.get(self.active_tab) {
@@ -760,6 +826,9 @@ impl TxtPadApp {
             }
             TopBarAction::CopyAll => self.copy_all_active(ctx),
             TopBarAction::Reload => self.reload_active_tab(),
+            TopBarAction::OpenFind => self.open_find_bar(ctx, false),
+            TopBarAction::OpenReplace => self.open_find_bar(ctx, true),
+            TopBarAction::OpenGotoLine => self.open_goto_line_dialog(),
             TopBarAction::ToggleWrap => {
                 self.settings.word_wrap = !self.settings.word_wrap;
                 self.schedule_settings_save();
@@ -993,13 +1062,31 @@ impl TxtPadApp {
             }
         }
         let flash = self.status_msg.as_ref().map(|(m, _)| m.clone());
+        let ctx_for_cursor = ui.ctx().clone();
         let info = self.tabs.get_mut(self.active_tab).map(|doc| {
             let lines = doc.line_count();
+            let stats = doc.ensure_stats();
             let size = format_byte_size(doc.content.len());
             let enc = if doc.lossy_utf8 {
                 "UTF-8 (lossy)"
             } else {
                 "UTF-8"
+            };
+            let cursor_label = if doc.use_virtualized_view() {
+                String::new()
+            } else {
+                let editor_id = egui::Id::unique(("txtpad_editor", doc.id));
+                let (ln, col) = TextEdit::load_state(&ctx_for_cursor, editor_id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| {
+                        char_index_to_line_col(
+                            &doc.line_starts,
+                            &doc.content,
+                            r.primary.index.into(),
+                        )
+                    })
+                    .unwrap_or((1, 1));
+                format!("Ln {ln}, Col {col}   ")
             };
             let dirty = if doc.dirty { "  Modified" } else { "" };
             let large = if doc.use_virtualized_view() {
@@ -1007,7 +1094,10 @@ impl TxtPadApp {
             } else {
                 ""
             };
-            format!("{lines} lines   {size}   {enc}{large}{dirty}")
+            format!(
+                "{cursor_label}{lines} lines   {} words   {} chars   {size}   {enc}{large}{dirty}",
+                stats.words, stats.chars
+            )
         });
         let zoom_pct = (self.settings.zoom_factor * 100.0).round() as u32;
 
@@ -1202,8 +1292,480 @@ impl TxtPadApp {
         }
     }
 
+    fn open_find_bar(&mut self, ctx: &egui::Context, show_replace: bool) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        // Seed the query from a single-line selection if one exists.
+        if let Some(doc) = self.tabs.get(self.active_tab)
+            && !doc.use_virtualized_view()
+        {
+            let editor_id = egui::Id::unique(("txtpad_editor", doc.id));
+            if let Some(range) =
+                TextEdit::load_state(ctx, editor_id).and_then(|s| s.cursor.char_range())
+                && range.primary.index != range.secondary.index
+            {
+                let start: usize = range.primary.index.min(range.secondary.index).into();
+                let end: usize = range.primary.index.max(range.secondary.index).into();
+                let selected: String = doc.content.chars().skip(start).take(end - start).collect();
+                if !selected.is_empty() && selected.len() <= 200 && !selected.contains('\n') {
+                    self.find.query = selected;
+                }
+            }
+        }
+        self.find.open = true;
+        self.find.show_replace = show_replace;
+        self.find.focus_find = true;
+        self.find.focus_replace = false;
+        self.refresh_find_matches();
+    }
+
+    fn open_goto_line_dialog(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.show_goto_line = true;
+        self.goto_line_input.clear();
+        self.focus_goto = true;
+    }
+
+    fn refresh_find_matches(&mut self) {
+        let Some(doc) = self.tabs.get(self.active_tab) else {
+            self.find.matches.clear();
+            self.find.current = 0;
+            self.find.cached_tab_id = None;
+            return;
+        };
+        let needs_refresh = self.find.cached_tab_id != Some(doc.id)
+            || self.find.cached_rev != doc.content_rev
+            || self.find.cached_query != self.find.query
+            || self.find.cached_case != self.find.case_sensitive;
+        if !needs_refresh {
+            return;
+        }
+        self.find.matches =
+            find_all_matches(&doc.content, &self.find.query, self.find.case_sensitive);
+        self.find.cached_tab_id = Some(doc.id);
+        self.find.cached_rev = doc.content_rev;
+        self.find.cached_query = self.find.query.clone();
+        self.find.cached_case = self.find.case_sensitive;
+        if self.find.matches.is_empty() || self.find.current >= self.find.matches.len() {
+            self.find.current = 0;
+        }
+    }
+
+    fn step_find_match(&mut self, delta: isize) {
+        self.refresh_find_matches();
+        let len = self.find.matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.find.current as isize + delta).rem_euclid(len as isize) as usize;
+        self.find.current = next;
+        self.queue_scroll_to_current_match();
+    }
+
+    fn queue_scroll_to_current_match(&mut self) {
+        let Some(range) = self.find.matches.get(self.find.current).cloned() else {
+            return;
+        };
+        let Some(doc) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        doc.ensure_line_index();
+        if doc.use_virtualized_view() {
+            let line_idx = doc
+                .line_starts
+                .partition_point(|&start| start <= range.start)
+                .saturating_sub(1);
+            self.pending_scroll_row = Some(line_idx);
+        } else {
+            let start_c = byte_offset_to_char_index(&doc.content, range.start);
+            let end_c = byte_offset_to_char_index(&doc.content, range.end);
+            self.pending_select_chars = Some((start_c, end_c));
+            self.pending_scroll_to_cursor = true;
+            self.find.scroll_to_match = true;
+        }
+    }
+
+    fn replace_current_match(&mut self) {
+        self.refresh_find_matches();
+        let Some(range) = self.find.matches.get(self.find.current).cloned() else {
+            return;
+        };
+        let replacement = self.find.replace.clone();
+        let Some(doc) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if !doc.editing {
+            self.flash_status("File is read-only. Click \"Edit anyway\" to replace.");
+            return;
+        }
+        if range.end <= doc.content.len()
+            && doc.content.is_char_boundary(range.start)
+            && doc.content.is_char_boundary(range.end)
+        {
+            doc.content.replace_range(range, &replacement);
+            doc.mark_edited();
+            self.refresh_find_matches();
+            self.queue_scroll_to_current_match();
+        }
+    }
+
+    fn replace_all_in_active(&mut self) {
+        if self.find.query.is_empty() {
+            return;
+        }
+        let query = self.find.query.clone();
+        let replacement = self.find.replace.clone();
+        let case_sensitive = self.find.case_sensitive;
+        let Some(doc) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        if !doc.editing {
+            self.flash_status("File is read-only. Click \"Edit anyway\" to replace.");
+            return;
+        }
+        let (new_content, count) =
+            replace_all_matches(&doc.content, &query, &replacement, case_sensitive);
+        if count > 0 {
+            doc.content = new_content;
+            doc.mark_edited();
+            self.refresh_find_matches();
+            let noun = if count == 1 { "match" } else { "matches" };
+            self.flash_status(format!("Replaced {count} {noun}"));
+        } else {
+            self.flash_status("No matches to replace");
+        }
+    }
+
+    fn draw_find_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.find.open || self.tabs.is_empty() {
+            return;
+        }
+        let theme = *get_theme(&self.settings.theme);
+        let is_readonly = self.tabs.get(self.active_tab).is_some_and(|d| !d.editing);
+
+        let mut close_bar = false;
+        let mut step_delta: Option<isize> = None;
+        let mut do_replace = false;
+        let mut do_replace_all = false;
+        let mut query_changed = false;
+
+        egui::Frame::new()
+            .fill(theme.surface)
+            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0, theme.border))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.horizontal(|ui| {
+                    let find_resp = ui.add(
+                        TextEdit::singleline(&mut self.find.query)
+                            .id(egui::Id::unique("txtpad_find_input"))
+                            .hint_text("Find...")
+                            .desired_width(210.0),
+                    );
+                    if self.find.focus_find {
+                        find_resp.request_focus();
+                        self.find.focus_find = false;
+                    }
+                    if find_resp.changed() {
+                        query_changed = true;
+                    }
+                    if find_resp.has_focus()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter))
+                    {
+                        step_delta = Some(-1);
+                    } else if find_resp.has_focus()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                    {
+                        step_delta = Some(1);
+                    }
+
+                    if styled_button(
+                        ui,
+                        "Aa",
+                        Vec2::new(28.0, 24.0),
+                        filter_pill_style(self.find.case_sensitive, theme),
+                    )
+                    .on_hover_text("Match case")
+                    .clicked()
+                    {
+                        self.find.case_sensitive = !self.find.case_sensitive;
+                        query_changed = true;
+                    }
+
+                    if styled_button(
+                        ui,
+                        "<",
+                        Vec2::new(24.0, 24.0),
+                        filter_pill_style(false, theme),
+                    )
+                    .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
+                    .clicked()
+                    {
+                        step_delta = Some(-1);
+                    }
+                    if styled_button(
+                        ui,
+                        ">",
+                        Vec2::new(24.0, 24.0),
+                        filter_pill_style(false, theme),
+                    )
+                    .on_hover_text("Next match (Enter / F3)")
+                    .clicked()
+                    {
+                        step_delta = Some(1);
+                    }
+
+                    let count_text = if self.find.query.is_empty() {
+                        String::new()
+                    } else if self.find.matches.is_empty() {
+                        "No matches".to_owned()
+                    } else {
+                        format!("{} / {}", self.find.current + 1, self.find.matches.len())
+                    };
+                    if !count_text.is_empty() {
+                        ui.label(RichText::new(count_text).small().color(theme.muted));
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::Close,
+                            theme.text,
+                            theme.accent,
+                        )
+                        .on_hover_text("Close Find bar (Esc)")
+                        .clicked()
+                        {
+                            close_bar = true;
+                        }
+                        if styled_button(
+                            ui,
+                            "Replace",
+                            Vec2::new(62.0, 24.0),
+                            filter_pill_style(self.find.show_replace, theme),
+                        )
+                        .on_hover_text("Toggle Replace row (Ctrl+H)")
+                        .clicked()
+                        {
+                            self.find.show_replace = !self.find.show_replace;
+                            if self.find.show_replace {
+                                self.find.focus_replace = true;
+                            }
+                        }
+                    });
+                });
+
+                if self.find.show_replace {
+                    ui.horizontal(|ui| {
+                        let repl_resp = ui.add(
+                            TextEdit::singleline(&mut self.find.replace)
+                                .id(egui::Id::unique("txtpad_replace_input"))
+                                .hint_text("Replace with...")
+                                .desired_width(210.0),
+                        );
+                        if self.find.focus_replace {
+                            repl_resp.request_focus();
+                            self.find.focus_replace = false;
+                        }
+                        if repl_resp.has_focus()
+                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                        {
+                            do_replace = true;
+                        }
+                        let can_replace = !is_readonly && !self.find.matches.is_empty();
+                        if ui
+                            .add_enabled(can_replace, egui::Button::new("Replace"))
+                            .clicked()
+                        {
+                            do_replace = true;
+                        }
+                        if ui
+                            .add_enabled(can_replace, egui::Button::new("Replace All"))
+                            .clicked()
+                        {
+                            do_replace_all = true;
+                        }
+                    });
+                }
+            });
+
+        if query_changed {
+            self.find.current = 0;
+            self.refresh_find_matches();
+            self.queue_scroll_to_current_match();
+        }
+        if let Some(delta) = step_delta {
+            self.step_find_match(delta);
+        }
+        if do_replace {
+            self.replace_current_match();
+        }
+        if do_replace_all {
+            self.replace_all_in_active();
+        }
+        if close_bar {
+            self.find.open = false;
+            self.find.scroll_to_match = false;
+        }
+    }
+
+    fn draw_goto_line_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_goto_line {
+            return;
+        }
+        let Some(total_lines) = self.tabs.get_mut(self.active_tab).map(|d| d.line_count()) else {
+            self.show_goto_line = false;
+            return;
+        };
+        let theme = *get_theme(&self.settings.theme);
+        let screen = ctx.content_rect();
+        let scrim = if theme.is_dark {
+            Color32::from_black_alpha(130)
+        } else {
+            Color32::from_black_alpha(72)
+        };
+        let card_width = 300.0_f32.min((screen.width() - 36.0).max(240.0));
+        let frame = egui::Frame::new()
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 20,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme.is_dark { 140 } else { 60 }),
+            })
+            .inner_margin(Margin::same(16));
+
+        let trimmed = self.goto_line_input.trim();
+        let parsed = if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            match trimmed.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= total_lines => Ok(Some(n)),
+                _ => Err(format!("Enter a number between 1 and {total_lines}.")),
+            }
+        };
+
+        let mut submit = false;
+        let mut cancel = false;
+
+        let modal_resp = egui::Modal::new(egui::Id::unique("txtpad_goto_line_modal"))
+            .backdrop_color(scrim)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(card_width);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+
+                ui.label(
+                    RichText::new("Go to Line")
+                        .size(16.0)
+                        .strong()
+                        .color(theme.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Line number (1 to {total_lines}):"))
+                        .size(12.5)
+                        .color(theme.muted),
+                );
+                ui.add_space(10.0);
+
+                let resp = ui.add_sized(
+                    Vec2::new(ui.available_width(), 28.0),
+                    TextEdit::singleline(&mut self.goto_line_input)
+                        .id(egui::Id::unique("txtpad_goto_line_input"))
+                        .hint_text("Line number..."),
+                );
+                if self.focus_goto {
+                    resp.request_focus();
+                    self.focus_goto = false;
+                }
+                if resp.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                {
+                    submit = true;
+                }
+
+                if let Err(ref msg) = parsed {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(12.0)
+                            .color(Color32::from_rgb(0xe0, 0x6c, 0x65)),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let primary_fg = contrast_text(theme.accent);
+                        if styled_button(
+                            ui,
+                            "Go",
+                            Vec2::new(68.0, 30.0),
+                            ModalButtonStyle {
+                                fill: theme.accent,
+                                hover_fill: theme.accent.linear_multiply(0.88),
+                                text: primary_fg,
+                                hover_text: primary_fg,
+                                stroke: Stroke::NONE,
+                                strong: true,
+                            },
+                        )
+                        .clicked()
+                        {
+                            submit = true;
+                        }
+                        if styled_button(
+                            ui,
+                            "Cancel",
+                            Vec2::new(72.0, 30.0),
+                            ModalButtonStyle {
+                                fill: theme.surface_alt,
+                                hover_fill: theme.border,
+                                text: theme.text,
+                                hover_text: theme.text,
+                                stroke: Stroke::new(1.0, theme.border),
+                                strong: false,
+                            },
+                        )
+                        .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if submit && let Ok(Some(line_1based)) = parsed {
+            self.show_goto_line = false;
+            if let Some(doc) = self.tabs.get_mut(self.active_tab) {
+                doc.ensure_line_index();
+                if doc.use_virtualized_view() {
+                    self.pending_scroll_row = Some(line_1based.saturating_sub(1));
+                } else {
+                    let char_idx =
+                        line_start_char_index(&doc.line_starts, &doc.content, line_1based);
+                    self.pending_select_chars = Some((char_idx, char_idx));
+                    self.pending_scroll_to_cursor = true;
+                    self.pending_focus_editor = true;
+                }
+            }
+        } else if cancel || modal_resp.backdrop_response.clicked() {
+            self.show_goto_line = false;
+        }
+    }
+
     fn draw_active_document(&mut self, ui: &mut egui::Ui) {
+        self.draw_find_bar(ui);
         self.draw_banners(ui);
+
+        if self.find.open {
+            self.refresh_find_matches();
+        }
 
         let theme = *get_theme(&self.settings.theme);
         let font_id = document_font_id(self.settings.font_size, self.settings.zoom_factor);
@@ -1223,6 +1785,35 @@ impl TxtPadApp {
             });
         }
 
+        let pending_select_chars = self.pending_select_chars.take();
+        let pending_scroll_to_cursor = std::mem::take(&mut self.pending_scroll_to_cursor);
+        let pending_focus_editor = std::mem::take(&mut self.pending_focus_editor);
+        let pending_scroll_row = self.pending_scroll_row.take();
+        let find_active =
+            self.find.open && !self.find.query.is_empty() && !self.find.matches.is_empty();
+        let find_current = self.find.current;
+        let highlight_rev = if find_active {
+            // Mix query, case flag, current index, and match count into a quick invalidation key.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in self.find.query.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= u64::from(self.find.case_sensitive);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= self.find.current as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= self.find.matches.len() as u64;
+            if h == 0 { 1 } else { h }
+        } else {
+            0
+        };
+        let highlight_matches = if find_active {
+            self.find.matches.as_slice()
+        } else {
+            &[]
+        };
+
         let Some(doc) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
@@ -1230,6 +1821,7 @@ impl TxtPadApp {
         let view = ViewOptions {
             font_id,
             font_rev,
+            highlight_rev,
             line_gap,
             scroll_lines,
             word_wrap,
@@ -1239,7 +1831,7 @@ impl TxtPadApp {
 
         if doc.use_virtualized_view() {
             doc.ensure_line_index();
-            draw_virtualized_reader(ui, doc, &view);
+            draw_virtualized_reader(ui, doc, &view, pending_scroll_row);
         } else {
             let cached = self
                 .galley_cache
@@ -1249,11 +1841,19 @@ impl TxtPadApp {
                     wrap_width_bits: 0,
                     font_id: FontId::default(),
                     font_rev: 0,
+                    highlight_rev: 0,
                     line_height_bits: 0,
                     color: Color32::TRANSPARENT,
                     galley: None,
                 });
-            draw_text_edit_pane(ui, doc, &view, cached);
+            let editor_req = EditorActionRequest {
+                select_chars: pending_select_chars,
+                scroll_to_cursor: pending_scroll_to_cursor,
+                focus_editor: pending_focus_editor,
+                highlights: highlight_matches,
+                active_highlight: find_current,
+            };
+            draw_text_edit_pane(ui, doc, &view, cached, editor_req);
         }
     }
 
@@ -1754,7 +2354,9 @@ impl eframe::App for TxtPadApp {
                 }
             });
 
-        if self.show_font_picker {
+        if self.show_goto_line {
+            self.draw_goto_line_dialog(&ctx);
+        } else if self.show_font_picker {
             self.draw_font_picker_dialog(&ctx);
         } else if self.pending_lossy_save.is_some() {
             self.draw_lossy_save_dialog(&ctx);
@@ -1973,6 +2575,22 @@ fn draw_menu(ui: &mut egui::Ui, s: MenuSnapshot<'_>, actions: &mut Vec<TopBarAct
     }
 
     menu_separator(ui, MENU_WIDTH, theme);
+
+    if s.has_active {
+        if menu_action_row(ui, MENU_WIDTH, "Find...", "Ctrl+F", true, theme) {
+            actions.push(TopBarAction::OpenFind);
+            ui.close();
+        }
+        if menu_action_row(ui, MENU_WIDTH, "Replace...", "Ctrl+H", true, theme) {
+            actions.push(TopBarAction::OpenReplace);
+            ui.close();
+        }
+        if menu_action_row(ui, MENU_WIDTH, "Go to Line...", "Ctrl+G", true, theme) {
+            actions.push(TopBarAction::OpenGotoLine);
+            ui.close();
+        }
+        menu_separator(ui, MENU_WIDTH, theme);
+    }
 
     if menu_toggle_row(ui, MENU_WIDTH, s.word_wrap, "Word Wrap", theme) {
         actions.push(TopBarAction::ToggleWrap);
@@ -2307,11 +2925,20 @@ fn format_line_gap(value: f32) -> String {
 struct ViewOptions {
     font_id: FontId,
     font_rev: u64,
+    highlight_rev: u64,
     line_gap: f32,
     scroll_lines: u32,
     word_wrap: bool,
     show_line_numbers: bool,
     theme: crate::themes::Theme,
+}
+
+struct EditorActionRequest<'a> {
+    select_chars: Option<(usize, usize)>,
+    scroll_to_cursor: bool,
+    focus_editor: bool,
+    highlights: &'a [Range<usize>],
+    active_highlight: usize,
 }
 
 fn filter_pill_style(active: bool, theme: crate::themes::Theme) -> ModalButtonStyle {
@@ -2376,14 +3003,88 @@ fn show_text_edit<'a>(
         .show(ui)
 }
 
+fn build_layout_job(
+    text: &str,
+    view: &ViewOptions,
+    line_height_px: f32,
+    wrap_width: f32,
+    highlights: &[Range<usize>],
+    active_highlight: usize,
+) -> LayoutJob {
+    let base_fmt = TextFormat {
+        font_id: view.font_id.clone(),
+        color: view.theme.text,
+        line_height: Some(line_height_px),
+        ..Default::default()
+    };
+    if highlights.is_empty() {
+        let mut job = LayoutJob::single_section(text.to_owned(), base_fmt);
+        job.wrap.max_width = wrap_width;
+        return job;
+    }
+
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+
+    let other_bg = if view.theme.is_dark {
+        view.theme.accent.linear_multiply(0.24)
+    } else {
+        view.theme.accent.linear_multiply(0.20)
+    };
+    let active_bg = if view.theme.is_dark {
+        view.theme.accent.linear_multiply(0.55)
+    } else {
+        view.theme.accent.linear_multiply(0.42)
+    };
+
+    // Cap rendered spans around the active match so giant match sets stay instant.
+    const MAX_SPANS: usize = 500;
+    let (start_i, end_i) = if highlights.len() <= MAX_SPANS {
+        (0, highlights.len())
+    } else {
+        let half = MAX_SPANS / 2;
+        let s = active_highlight.saturating_sub(half);
+        let e = (s + MAX_SPANS).min(highlights.len());
+        (e.saturating_sub(MAX_SPANS), e)
+    };
+
+    let mut cursor = 0usize;
+    for (idx, range) in highlights.iter().enumerate().take(end_i).skip(start_i) {
+        if range.start < cursor
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        if range.start > cursor {
+            job.append(&text[cursor..range.start], 0.0, base_fmt.clone());
+        }
+        let mut hi_fmt = base_fmt.clone();
+        hi_fmt.background = if idx == active_highlight {
+            active_bg
+        } else {
+            other_bg
+        };
+        job.append(&text[range.start..range.end], 0.0, hi_fmt);
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, base_fmt);
+    }
+    job
+}
+
 fn draw_text_edit_pane(
     ui: &mut egui::Ui,
     doc: &mut Document,
     view: &ViewOptions,
     cached: &mut CachedGalley,
+    req: EditorActionRequest<'_>,
 ) {
     let font_id = view.font_id.clone();
     let font_rev = view.font_rev;
+    let highlight_rev = view.highlight_rev;
     let line_gap = view.line_gap;
     let scroll_lines = view.scroll_lines;
     let word_wrap = view.word_wrap;
@@ -2437,12 +3138,23 @@ fn draw_text_edit_pane(
                         })
                         .show(ui, |ui| {
                             let editor_id = egui::Id::unique(("txtpad_editor", doc_id));
+                            if let Some((start_c, end_c)) = req.select_chars {
+                                let mut state =
+                                    TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+                                state.cursor.set_char_range(Some(CCursorRange::two(
+                                    CCursor::new(start_c),
+                                    CCursor::new(end_c),
+                                )));
+                                state.store(ui.ctx(), editor_id);
+                            }
+
                             let mut layouter =
                                 |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
                                     let wrap_bits = wrap_width.to_bits();
                                     let text = buffer.as_str();
                                     if let Some(existing) = &cached.galley
                                         && cached.font_rev == font_rev
+                                        && cached.highlight_rev == highlight_rev
                                         && cached.wrap_width_bits == wrap_bits
                                         && cached.line_height_bits == line_height_bits
                                         && cached.color == text_color
@@ -2451,16 +3163,14 @@ fn draw_text_edit_pane(
                                     {
                                         return Arc::clone(existing);
                                     }
-                                    let mut job = LayoutJob::single_section(
-                                        text.to_owned(),
-                                        TextFormat {
-                                            font_id: layout_font.clone(),
-                                            color: text_color,
-                                            line_height: Some(line_height_px),
-                                            ..Default::default()
-                                        },
+                                    let job = build_layout_job(
+                                        text,
+                                        view,
+                                        line_height_px,
+                                        wrap_width,
+                                        req.highlights,
+                                        req.active_highlight,
                                     );
-                                    job.wrap.max_width = wrap_width;
                                     let galley = ui.fonts_mut(|f| f.layout_job(job));
                                     cached.text.clear();
                                     cached.text.push_str(text);
@@ -2469,6 +3179,7 @@ fn draw_text_edit_pane(
                                     cached.color = text_color;
                                     cached.font_id = layout_font.clone();
                                     cached.font_rev = font_rev;
+                                    cached.highlight_rev = highlight_rev;
                                     cached.galley = Some(Arc::clone(&galley));
                                     galley
                                 };
@@ -2495,6 +3206,19 @@ fn draw_text_edit_pane(
                                     &mut layouter,
                                 )
                             };
+
+                            if req.focus_editor {
+                                output.response.request_focus();
+                            }
+                            if req.scroll_to_cursor
+                                && let Some(range) = output.cursor_range
+                            {
+                                let cursor_rect = output
+                                    .galley
+                                    .pos_from_cursor(range.primary)
+                                    .translate(output.galley_pos.to_vec2());
+                                ui.scroll_to_rect(cursor_rect.expand(4.0), Some(Align::Center));
+                            }
 
                             if doc.editing && output.response.changed() {
                                 doc.mark_edited();
@@ -2552,7 +3276,12 @@ fn draw_text_edit_pane(
         });
 }
 
-fn draw_virtualized_reader(ui: &mut egui::Ui, doc: &Document, view: &ViewOptions) {
+fn draw_virtualized_reader(
+    ui: &mut egui::Ui,
+    doc: &Document,
+    view: &ViewOptions,
+    scroll_to_row: Option<usize>,
+) {
     let font_id = view.font_id.clone();
     let line_gap = view.line_gap;
     let scroll_lines = view.scroll_lines;
@@ -2568,39 +3297,43 @@ fn draw_virtualized_reader(ui: &mut egui::Ui, doc: &Document, view: &ViewOptions
     let num_font = FontId::new(font_id.size, egui::FontFamily::Monospace);
     let scroll_scale = scroll_lines as f32 / 3.0;
 
-    ScrollArea::both()
+    let mut scroll = ScrollArea::both()
         .id_salt(("txtpad_virt_scroll", doc.id))
         .auto_shrink([false, false])
-        .wheel_scroll_multiplier(Vec2::new(1.0, scroll_scale))
-        .show_rows(ui, row_height, total_rows, |ui, row_range| {
-            ui.set_min_height((row_range.len() as f32) * row_height);
-            for row_idx in row_range {
-                let line = doc.line_slice(row_idx);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if show_line_numbers {
-                        let (num_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(g_width, row_height), Sense::hover());
-                        ui.painter().line_segment(
-                            [
-                                Pos2::new(num_rect.max.x - 1.0, num_rect.min.y),
-                                Pos2::new(num_rect.max.x - 1.0, num_rect.max.y),
-                            ],
-                            Stroke::new(1.0, theme.border),
-                        );
-                        ui.painter().text(
-                            Pos2::new(num_rect.max.x - 8.0, num_rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            (row_idx + 1).to_string(),
-                            num_font.clone(),
-                            theme.muted,
-                        );
-                    }
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(line).font(font_id.clone()).color(theme.text));
-                });
-            }
-        });
+        .wheel_scroll_multiplier(Vec2::new(1.0, scroll_scale));
+    if let Some(row) = scroll_to_row {
+        scroll = scroll.vertical_scroll_offset(row as f32 * row_height);
+    }
+
+    scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
+        ui.set_min_height((row_range.len() as f32) * row_height);
+        for row_idx in row_range {
+            let line = doc.line_slice(row_idx);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if show_line_numbers {
+                    let (num_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(g_width, row_height), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(num_rect.max.x - 1.0, num_rect.min.y),
+                            Pos2::new(num_rect.max.x - 1.0, num_rect.max.y),
+                        ],
+                        Stroke::new(1.0, theme.border),
+                    );
+                    ui.painter().text(
+                        Pos2::new(num_rect.max.x - 8.0, num_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        (row_idx + 1).to_string(),
+                        num_font.clone(),
+                        theme.muted,
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new(line).font(font_id.clone()).color(theme.text));
+            });
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

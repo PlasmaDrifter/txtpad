@@ -1,11 +1,19 @@
 //! Document model, fast line indexing, UTF-8 loading, and atomic saving for `txtpad`.
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
 use crate::settings::atomic_write_file;
+
+/// Cached word and character counts for a document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocStats {
+    pub words: usize,
+    pub chars: usize,
+}
 
 /// Byte threshold above which files default to virtualized read-only rendering
 /// unless the user explicitly unlocks editing.
@@ -34,8 +42,14 @@ pub struct Document {
     pub lossy_utf8: bool,
     /// True when the backing file changed on disk while this tab had unsaved edits.
     pub external_change_pending: bool,
+    /// Monotonic revision counter bumped whenever buffer contents change.
+    pub content_rev: u64,
     /// Whether line index needs rebuilding after buffer mutations.
     line_index_dirty: bool,
+    /// Cached word/character counts.
+    stats: DocStats,
+    /// Whether `stats` needs recomputing after buffer mutations.
+    stats_dirty: bool,
 }
 
 impl Document {
@@ -57,7 +71,10 @@ impl Document {
             editing: true,
             lossy_utf8: false,
             external_change_pending: false,
+            content_rev: 0,
             line_index_dirty: false,
+            stats: DocStats::default(),
+            stats_dirty: false,
         }
     }
 
@@ -80,7 +97,10 @@ impl Document {
             editing: !is_large,
             lossy_utf8,
             external_change_pending: false,
+            content_rev: 0,
             line_index_dirty: false,
+            stats: DocStats::default(),
+            stats_dirty: true,
         })
     }
 
@@ -109,6 +129,8 @@ impl Document {
     pub fn mark_edited(&mut self) {
         self.dirty = true;
         self.line_index_dirty = true;
+        self.stats_dirty = true;
+        self.content_rev = self.content_rev.wrapping_add(1);
     }
 
     /// Rebuild `line_starts` if the buffer was modified since the last scan.
@@ -117,6 +139,18 @@ impl Document {
             self.line_starts = compute_line_starts(&self.content);
             self.line_index_dirty = false;
         }
+    }
+
+    /// Recompute word and character counts if the buffer was modified.
+    pub fn ensure_stats(&mut self) -> DocStats {
+        if self.stats_dirty {
+            self.stats = DocStats {
+                words: self.content.split_whitespace().count(),
+                chars: self.content.chars().count(),
+            };
+            self.stats_dirty = false;
+        }
+        self.stats
     }
 
     /// Number of logical lines in the document (always at least 1).
@@ -152,7 +186,9 @@ impl Document {
         self.lossy_utf8 = lossy_utf8;
         self.dirty = false;
         self.external_change_pending = false;
+        self.content_rev = self.content_rev.wrapping_add(1);
         self.line_index_dirty = false;
+        self.stats_dirty = true;
         Ok(())
     }
 
@@ -214,6 +250,143 @@ pub fn format_byte_size(bytes: usize) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / MB)
     }
+}
+
+/// Find all non-overlapping byte ranges matching `needle` in `haystack`.
+pub fn find_all_matches(haystack: &str, needle: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    if needle.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    if case_sensitive {
+        let mut start = 0;
+        while start <= haystack.len() {
+            let Some(rel) = haystack[start..].find(needle) else {
+                break;
+            };
+            let abs = start + rel;
+            let end = abs + needle.len();
+            matches.push(abs..end);
+            start = end;
+        }
+        return matches;
+    }
+
+    // Fast path for ASCII text and needle.
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        if n.len() > h.len() {
+            return matches;
+        }
+        let mut i = 0;
+        while i + n.len() <= h.len() {
+            if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                matches.push(i..i + n.len());
+                i += n.len();
+            } else {
+                i += 1;
+            }
+        }
+        return matches;
+    }
+
+    // General UTF-8 case-insensitive match preserving exact byte ranges in `haystack`.
+    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() {
+        return matches;
+    }
+    let mut search_from = 0;
+    while search_from < haystack.len() {
+        let mut found_end = None;
+        let mut chars = haystack[search_from..].char_indices();
+        let mut matched = 0;
+        'scan: while matched < needle_lower.len() {
+            let Some((rel_idx, ch)) = chars.next() else {
+                break;
+            };
+            for lc in ch.to_lowercase() {
+                if matched < needle_lower.len() && lc == needle_lower[matched] {
+                    matched += 1;
+                } else {
+                    break 'scan;
+                }
+            }
+            if matched == needle_lower.len() {
+                found_end = Some(search_from + rel_idx + ch.len_utf8());
+            }
+        }
+        if let Some(end) = found_end {
+            matches.push(search_from..end);
+            search_from = end;
+        } else if let Some(ch) = haystack[search_from..].chars().next() {
+            search_from += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    matches
+}
+
+/// Replace all non-overlapping occurrences of `needle` with `replacement`.
+/// Returns the new string and the number of replacements performed.
+pub fn replace_all_matches(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
+    let matches = find_all_matches(haystack, needle, case_sensitive);
+    if matches.is_empty() {
+        return (haystack.to_owned(), 0);
+    }
+    let count = matches.len();
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0;
+    for range in matches {
+        out.push_str(&haystack[cursor..range.start]);
+        out.push_str(replacement);
+        cursor = range.end;
+    }
+    out.push_str(&haystack[cursor..]);
+    (out, count)
+}
+
+/// Convert a byte offset in `text` (snapped down to a UTF-8 char boundary) to a char index.
+pub fn byte_offset_to_char_index(text: &str, byte_offset: usize) -> usize {
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    text[..clamped].chars().count()
+}
+
+/// Convert a `TextEdit` character index into a 1-based `(line, col)` tuple.
+pub fn char_index_to_line_col(
+    line_starts: &[usize],
+    text: &str,
+    char_idx: usize,
+) -> (usize, usize) {
+    let byte_off = text
+        .char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(idx, _)| idx);
+    let line_idx = line_starts
+        .partition_point(|&start| start <= byte_off)
+        .saturating_sub(1);
+    let line_start = line_starts.get(line_idx).copied().unwrap_or(0);
+    let col = text[line_start..byte_off].chars().count() + 1;
+    (line_idx + 1, col)
+}
+
+/// Return the character index at the start of a 1-based line number (clamped to valid range).
+pub fn line_start_char_index(line_starts: &[usize], text: &str, line_1based: usize) -> usize {
+    if line_starts.is_empty() {
+        return 0;
+    }
+    let idx = line_1based.clamp(1, line_starts.len()) - 1;
+    let byte_start = line_starts[idx];
+    byte_offset_to_char_index(text, byte_start)
 }
 
 #[cfg(test)]
@@ -315,5 +488,66 @@ mod tests {
         assert_eq!(doc.watch_dir(), fs::canonicalize(&dir_a).ok().as_deref());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_and_replace_helpers_handle_case_and_unicode() {
+        let text = "Hello hello HELLO café CAFÉ";
+        let cs = find_all_matches(text, "hello", true);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(&text[cs[0].clone()], "hello");
+
+        let ci = find_all_matches(text, "hello", false);
+        assert_eq!(ci.len(), 3);
+        assert_eq!(&text[ci[0].clone()], "Hello");
+        assert_eq!(&text[ci[1].clone()], "hello");
+        assert_eq!(&text[ci[2].clone()], "HELLO");
+
+        let uni = find_all_matches(text, "café", false);
+        assert_eq!(uni.len(), 2);
+        assert_eq!(&text[uni[0].clone()], "café");
+        assert_eq!(&text[uni[1].clone()], "CAFÉ");
+
+        let (replaced, count) = replace_all_matches("aa bb aa", "aa", "zz", true);
+        assert_eq!(replaced, "zz bb zz");
+        assert_eq!(count, 2);
+
+        assert!(find_all_matches("abc", "", false).is_empty());
+        assert_eq!(
+            replace_all_matches("abc", "", "x", false),
+            ("abc".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn line_col_and_stats_helpers_handle_utf8() {
+        let mut doc = Document::new_untitled(1, 1);
+        doc.content = "one two\ncafé ok\nend".to_owned();
+        doc.mark_edited();
+        doc.ensure_line_index();
+
+        let stats = doc.ensure_stats();
+        assert_eq!(stats.words, 5);
+        assert_eq!(stats.chars, doc.content.chars().count());
+
+        assert_eq!(
+            char_index_to_line_col(&doc.line_starts, &doc.content, 0),
+            (1, 1)
+        );
+        assert_eq!(
+            char_index_to_line_col(&doc.line_starts, &doc.content, 8),
+            (2, 1)
+        );
+        assert_eq!(
+            char_index_to_line_col(&doc.line_starts, &doc.content, 12),
+            (2, 5)
+        );
+
+        assert_eq!(line_start_char_index(&doc.line_starts, &doc.content, 1), 0);
+        assert_eq!(line_start_char_index(&doc.line_starts, &doc.content, 2), 8);
+        assert_eq!(
+            line_start_char_index(&doc.line_starts, &doc.content, 99),
+            16
+        );
     }
 }
