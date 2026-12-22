@@ -23,6 +23,12 @@ pub const MIN_LINE_GAP: f32 = 1.0;
 pub const MAX_LINE_GAP: f32 = 2.5;
 /// Default line-height multiplier.
 pub const DEFAULT_LINE_GAP: f32 = 1.25;
+/// Minimum scroll lines per wheel notch.
+pub const MIN_SCROLL_LINES: u32 = 1;
+/// Maximum scroll lines per wheel notch.
+pub const MAX_SCROLL_LINES: u32 = 25;
+/// Default scroll lines per wheel notch.
+pub const DEFAULT_SCROLL_LINES: u32 = 3;
 /// Minimum zoom multiplier.
 pub const MIN_ZOOM: f32 = 0.5;
 /// Maximum zoom multiplier.
@@ -61,6 +67,8 @@ pub struct Settings {
     pub zoom_factor: f32,
     /// Line-height multiplier controlling vertical gap between lines.
     pub line_gap: f32,
+    /// Number of lines scrolled per mouse-wheel notch.
+    pub scroll_lines: u32,
     /// Wrap long lines at the viewport width.
     pub word_wrap: bool,
     /// Show line numbers beside the text.
@@ -81,6 +89,7 @@ impl Default for Settings {
             font_size: DEFAULT_FONT_SIZE,
             zoom_factor: 1.0,
             line_gap: DEFAULT_LINE_GAP,
+            scroll_lines: DEFAULT_SCROLL_LINES,
             word_wrap: true,
             show_line_numbers: false,
             window_width: DEFAULT_WINDOW_WIDTH,
@@ -110,6 +119,8 @@ impl Settings {
             self.line_gap = DEFAULT_LINE_GAP;
         }
         self.line_gap = (self.line_gap.clamp(MIN_LINE_GAP, MAX_LINE_GAP) * 100.0).round() / 100.0;
+
+        self.scroll_lines = self.scroll_lines.clamp(MIN_SCROLL_LINES, MAX_SCROLL_LINES);
 
         if !self.window_width.is_finite() {
             self.window_width = DEFAULT_WINDOW_WIDTH;
@@ -236,6 +247,7 @@ mod tests {
             font_size: f32::NAN,
             zoom_factor: 9.0,
             line_gap: 0.2,
+            scroll_lines: 99,
             window_width: 100.0,
             window_height: f32::INFINITY,
             ..Settings::default()
@@ -245,6 +257,7 @@ mod tests {
         assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(s.zoom_factor, MAX_ZOOM);
         assert_eq!(s.line_gap, MIN_LINE_GAP);
+        assert_eq!(s.scroll_lines, MAX_SCROLL_LINES);
         assert_eq!(s.window_width, MIN_WINDOW_WIDTH);
         assert_eq!(s.window_height, DEFAULT_WINDOW_HEIGHT);
     }
@@ -259,6 +272,7 @@ mod tests {
             font_size: 16.0,
             zoom_factor: 1.25,
             line_gap: 1.5,
+            scroll_lines: 6,
             word_wrap: false,
             show_line_numbers: true,
             window_width: 1024.0,

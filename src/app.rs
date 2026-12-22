@@ -18,8 +18,9 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::document::{Document, format_byte_size};
 use crate::icon::theme_icon_data;
 use crate::settings::{
-    DEFAULT_FONT_SIZE, FontStyle, MAX_FONT_SIZE, MAX_LINE_GAP, MAX_ZOOM, MIN_FONT_SIZE,
-    MIN_LINE_GAP, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MIN_ZOOM, Settings, save_settings,
+    DEFAULT_FONT_SIZE, FontStyle, MAX_FONT_SIZE, MAX_LINE_GAP, MAX_SCROLL_LINES, MAX_ZOOM,
+    MIN_FONT_SIZE, MIN_LINE_GAP, MIN_SCROLL_LINES, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MIN_ZOOM,
+    Settings, save_settings,
 };
 use crate::themes::{
     THEMES, apply_theme, document_font_id, get_theme, install_system_fonts, next_theme_key,
@@ -128,6 +129,7 @@ enum TopBarAction {
     SetFontStyle(FontStyle),
     SetLineGap(f32),
     AdjustLineGap(f32),
+    SetScrollLines(u32),
     SetTheme(&'static str),
     AdjustZoom(f32),
     ResetZoom,
@@ -689,6 +691,10 @@ impl TxtPadApp {
                 self.settings.line_gap = next;
                 self.schedule_settings_save();
             }
+            TopBarAction::SetScrollLines(lines) => {
+                self.settings.scroll_lines = lines.clamp(MIN_SCROLL_LINES, MAX_SCROLL_LINES);
+                self.schedule_settings_save();
+            }
             TopBarAction::SetTheme(key) => self.set_theme(key),
             TopBarAction::AdjustZoom(delta) => self.adjust_zoom(delta),
             TopBarAction::ResetZoom => self.reset_zoom(),
@@ -723,6 +729,7 @@ impl TxtPadApp {
         let font_size = self.settings.font_size;
         let zoom_factor = self.settings.zoom_factor;
         let line_gap = self.settings.line_gap;
+        let scroll_lines = self.settings.scroll_lines;
         let theme_key = self.settings.theme.clone();
 
         egui::Panel::top("txtpad_top_bar")
@@ -804,6 +811,7 @@ impl TxtPadApp {
                                     font_size,
                                     zoom_factor,
                                     line_gap,
+                                    scroll_lines,
                                     theme_key: &theme_key,
                                     theme,
                                 },
@@ -1099,24 +1107,32 @@ impl TxtPadApp {
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
         let line_gap = self.settings.line_gap;
+        let scroll_lines = self.settings.scroll_lines;
+
+        let line_height_px = (font_id.size * line_gap).max(font_id.size);
+        ui.ctx().options_mut(|o| {
+            // 3 lines as baseline when wheel_scroll_multiplier = scroll_lines / 3.0.
+            o.input_options.line_scroll_speed = line_height_px * 3.0;
+        });
 
         let Some(doc) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
 
+        let view = ViewOptions {
+            font_id,
+            line_gap,
+            scroll_lines,
+            word_wrap,
+            show_line_numbers,
+            theme,
+        };
+
         if doc.use_virtualized_view() {
             doc.ensure_line_index();
-            draw_virtualized_reader(ui, doc, font_id, line_gap, show_line_numbers, theme);
+            draw_virtualized_reader(ui, doc, &view);
         } else {
-            draw_text_edit_pane(
-                ui,
-                doc,
-                font_id,
-                line_gap,
-                word_wrap,
-                show_line_numbers,
-                theme,
-            );
+            draw_text_edit_pane(ui, doc, &view);
         }
     }
 
@@ -1368,6 +1384,7 @@ struct MenuSnapshot<'a> {
     font_size: f32,
     zoom_factor: f32,
     line_gap: f32,
+    scroll_lines: u32,
     theme_key: &'a str,
     theme: crate::themes::Theme,
 }
@@ -1640,6 +1657,38 @@ fn draw_menu(ui: &mut egui::Ui, s: MenuSnapshot<'_>, actions: &mut Vec<TopBarAct
         }
     });
 
+    let scroll_summary = if s.scroll_lines == 1 {
+        "1 line".to_owned()
+    } else {
+        format!("{} lines", s.scroll_lines)
+    };
+    draw_submenu_trigger(ui, MENU_WIDTH, "Scroll", &scroll_summary, theme, |ui| {
+        for preset in [1_u32, 3, 6, 9, 12] {
+            let label = if preset == 1 {
+                "1 line".to_owned()
+            } else {
+                format!("{preset} lines")
+            };
+            if menu_toggle_row(ui, SUBMENU_WIDTH, s.scroll_lines == preset, &label, theme) {
+                actions.push(TopBarAction::SetScrollLines(preset));
+                ui.close();
+            }
+        }
+        menu_separator(ui, SUBMENU_WIDTH, theme);
+        if menu_action_row(ui, SUBMENU_WIDTH, "Increase", "+1", true, theme) {
+            actions.push(TopBarAction::SetScrollLines(
+                s.scroll_lines.saturating_add(1),
+            ));
+            ui.close();
+        }
+        if menu_action_row(ui, SUBMENU_WIDTH, "Decrease", "-1", true, theme) {
+            actions.push(TopBarAction::SetScrollLines(
+                s.scroll_lines.saturating_sub(1).max(MIN_SCROLL_LINES),
+            ));
+            ui.close();
+        }
+    });
+
     let active_theme_label = get_theme(s.theme_key).label;
     draw_submenu_trigger(ui, MENU_WIDTH, "Theme", active_theme_label, theme, |ui| {
         for t in THEMES {
@@ -1840,23 +1889,32 @@ fn format_line_gap(value: f32) -> String {
     }
 }
 
-fn draw_text_edit_pane(
-    ui: &mut egui::Ui,
-    doc: &mut Document,
+struct ViewOptions {
     font_id: FontId,
     line_gap: f32,
+    scroll_lines: u32,
     word_wrap: bool,
     show_line_numbers: bool,
     theme: crate::themes::Theme,
-) {
+}
+
+fn draw_text_edit_pane(ui: &mut egui::Ui, doc: &mut Document, view: &ViewOptions) {
+    let font_id = view.font_id.clone();
+    let line_gap = view.line_gap;
+    let scroll_lines = view.scroll_lines;
+    let word_wrap = view.word_wrap;
+    let show_line_numbers = view.show_line_numbers;
+    let theme = view.theme;
     let scroll_axes = if word_wrap {
         [false, true]
     } else {
         [true, true]
     };
+    let scroll_scale = scroll_lines as f32 / 3.0;
     ScrollArea::new(scroll_axes)
         .id_salt(("txtpad_edit_scroll", doc.id))
         .auto_shrink([false, false])
+        .wheel_scroll_multiplier(Vec2::new(1.0, scroll_scale))
         .show(ui, |ui| {
             let gutter_width = if show_line_numbers {
                 let lines = doc.line_count().max(1);
@@ -1980,14 +2038,12 @@ fn draw_text_edit_pane(
         });
 }
 
-fn draw_virtualized_reader(
-    ui: &mut egui::Ui,
-    doc: &Document,
-    font_id: FontId,
-    line_gap: f32,
-    show_line_numbers: bool,
-    theme: crate::themes::Theme,
-) {
+fn draw_virtualized_reader(ui: &mut egui::Ui, doc: &Document, view: &ViewOptions) {
+    let font_id = view.font_id.clone();
+    let line_gap = view.line_gap;
+    let scroll_lines = view.scroll_lines;
+    let show_line_numbers = view.show_line_numbers;
+    let theme = view.theme;
     let total_rows = doc.line_starts.len();
     let row_height = (font_id.size * line_gap).max(font_id.size);
     let gutter_width = if show_line_numbers {
@@ -1997,10 +2053,12 @@ fn draw_virtualized_reader(
         0.0
     };
     let num_font = FontId::new(font_id.size, egui::FontFamily::Monospace);
+    let scroll_scale = scroll_lines as f32 / 3.0;
 
     ScrollArea::both()
         .id_salt(("txtpad_virt_scroll", doc.id))
         .auto_shrink([false, false])
+        .wheel_scroll_multiplier(Vec2::new(1.0, scroll_scale))
         .show_rows(ui, row_height, total_rows, |ui, row_range| {
             ui.set_min_height((row_range.len() as f32) * row_height);
             for row_idx in row_range {
