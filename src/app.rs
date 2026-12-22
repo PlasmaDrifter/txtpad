@@ -23,7 +23,8 @@ use crate::settings::{
     Settings, save_settings,
 };
 use crate::themes::{
-    THEMES, apply_theme, document_font_id, get_theme, install_system_fonts, next_theme_key,
+    FontManager, SystemFontEntry, THEMES, apply_theme, discover_system_fonts, document_font_id,
+    get_theme, next_theme_key,
 };
 
 const RESIZE_MARGIN: f32 = 7.0;
@@ -120,6 +121,7 @@ struct CachedGalley {
     text: String,
     wrap_width_bits: u32,
     font_id: FontId,
+    font_rev: u64,
     line_height_bits: u32,
     color: Color32,
     galley: Option<Arc<egui::Galley>>,
@@ -137,6 +139,7 @@ enum TopBarAction {
     ToggleWrap,
     ToggleLineNumbers,
     SetFontStyle(FontStyle),
+    OpenFontPicker,
     SetLineGap(f32),
     AdjustLineGap(f32),
     SetScrollLines(u32),
@@ -168,6 +171,12 @@ pub struct TxtPadApp {
     last_saves: HashMap<PathBuf, Instant>,
     galley_cache: HashMap<u64, CachedGalley>,
     last_line_scroll_speed: f32,
+    font_manager: FontManager,
+    font_rev: u64,
+    show_font_picker: bool,
+    font_search: String,
+    font_filter_mono: bool,
+    discovered_fonts: Option<Vec<SystemFontEntry>>,
     maximized: bool,
     fullscreen: bool,
     theme_dirty: bool,
@@ -186,7 +195,11 @@ impl TxtPadApp {
         let wheel_zoom_bridge = Arc::new(Mutex::new(WheelZoomBridge::default()));
         cc.egui_ctx
             .add_plugin(WheelZoomPlugin::new(Arc::clone(&wheel_zoom_bridge)));
-        install_system_fonts(&cc.egui_ctx);
+        let (font_manager, font_warning) = FontManager::init(
+            &cc.egui_ctx,
+            settings.font_style,
+            settings.font_family.as_deref(),
+        );
         apply_theme(&cc.egui_ctx, &settings.theme);
 
         let (watch_tx, watch_rx) = mpsc::channel();
@@ -209,6 +222,12 @@ impl TxtPadApp {
             last_saves: HashMap::new(),
             galley_cache: HashMap::new(),
             last_line_scroll_speed: 0.0,
+            font_manager,
+            font_rev: 1,
+            show_font_picker: false,
+            font_search: String::new(),
+            font_filter_mono: true,
+            discovered_fonts: None,
             maximized: false,
             fullscreen: false,
             theme_dirty: false,
@@ -217,6 +236,8 @@ impl TxtPadApp {
         };
 
         if let Some(warning) = settings_warning {
+            app.flash_status(warning);
+        } else if let Some(warning) = font_warning {
             app.flash_status(warning);
         }
         for path in initial_files {
@@ -576,7 +597,9 @@ impl TxtPadApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
-        let modal_open = self.pending_close.is_some() || self.pending_lossy_save.is_some();
+        let modal_open = self.pending_close.is_some()
+            || self.pending_lossy_save.is_some()
+            || self.show_font_picker;
 
         // Drain wheel zoom events so buffered steps don't fire when a modal closes.
         let zoom_steps = self
@@ -588,7 +611,9 @@ impl TxtPadApp {
 
         if modal_open {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                if self.pending_lossy_save.is_some() {
+                if self.show_font_picker {
+                    self.show_font_picker = false;
+                } else if self.pending_lossy_save.is_some() {
                     self.pending_lossy_save = None;
                 } else {
                     self.pending_close = None;
@@ -745,7 +770,14 @@ impl TxtPadApp {
             }
             TopBarAction::SetFontStyle(style) => {
                 self.settings.font_style = style;
-                self.schedule_settings_save();
+                self.settings.font_family = None;
+                self.apply_active_font(ctx, None);
+            }
+            TopBarAction::OpenFontPicker => {
+                if self.discovered_fonts.is_none() {
+                    self.discovered_fonts = Some(discover_system_fonts());
+                }
+                self.show_font_picker = true;
             }
             TopBarAction::SetLineGap(gap) => {
                 self.settings.line_gap =
@@ -795,6 +827,7 @@ impl TxtPadApp {
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
         let font_style = self.settings.font_style;
+        let font_family = self.settings.font_family.clone();
         let font_size = self.settings.font_size;
         let zoom_factor = self.settings.zoom_factor;
         let line_gap = self.settings.line_gap;
@@ -877,6 +910,7 @@ impl TxtPadApp {
                                     word_wrap,
                                     show_line_numbers,
                                     font_style,
+                                    font_family: font_family.as_deref(),
                                     font_size,
                                     zoom_factor,
                                     line_gap,
@@ -1172,11 +1206,8 @@ impl TxtPadApp {
         self.draw_banners(ui);
 
         let theme = *get_theme(&self.settings.theme);
-        let font_id = document_font_id(
-            self.settings.font_style,
-            self.settings.font_size,
-            self.settings.zoom_factor,
-        );
+        let font_id = document_font_id(self.settings.font_size, self.settings.zoom_factor);
+        let font_rev = self.font_rev;
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
         let line_gap = self.settings.line_gap;
@@ -1198,6 +1229,7 @@ impl TxtPadApp {
 
         let view = ViewOptions {
             font_id,
+            font_rev,
             line_gap,
             scroll_lines,
             word_wrap,
@@ -1216,11 +1248,272 @@ impl TxtPadApp {
                     text: String::new(),
                     wrap_width_bits: 0,
                     font_id: FontId::default(),
+                    font_rev: 0,
                     line_height_bits: 0,
                     color: Color32::TRANSPARENT,
                     galley: None,
                 });
             draw_text_edit_pane(ui, doc, &view, cached);
+        }
+    }
+
+    fn apply_active_font(&mut self, ctx: &egui::Context, known_path: Option<&Path>) {
+        if let Some(warning) = self.font_manager.apply_doc_font(
+            ctx,
+            self.settings.font_style,
+            self.settings.font_family.as_deref(),
+            known_path,
+        ) {
+            self.flash_status(warning);
+        }
+        self.font_rev = self.font_rev.wrapping_add(1);
+        self.last_line_scroll_speed = 0.0;
+        self.schedule_settings_save();
+    }
+
+    fn draw_font_picker_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_font_picker {
+            return;
+        }
+        let theme = *get_theme(&self.settings.theme);
+        let screen = ctx.content_rect();
+        let scrim = if theme.is_dark {
+            Color32::from_black_alpha(130)
+        } else {
+            Color32::from_black_alpha(72)
+        };
+        let card_width = 380.0_f32.min((screen.width() - 36.0).max(280.0));
+        let frame = egui::Frame::new()
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 20,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme.is_dark { 140 } else { 60 }),
+            })
+            .inner_margin(Margin::same(16));
+
+        let needle = self.font_search.trim().to_ascii_lowercase();
+        let filter_mono = self.font_filter_mono;
+        let active_family = self.settings.font_family.as_deref();
+        let filtered: Vec<(String, PathBuf, bool)> = self
+            .discovered_fonts
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|e| {
+                (!filter_mono || e.is_mono)
+                    && (needle.is_empty() || e.family.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|e| (e.family.clone(), e.path.clone(), e.is_mono))
+            .collect();
+
+        let mut picked: Option<(String, PathBuf)> = None;
+        let mut reset_to_preset = false;
+        let mut close_picker = false;
+
+        let modal_resp = egui::Modal::new(egui::Id::unique("txtpad_font_picker"))
+            .backdrop_color(scrim)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(card_width);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Select Font")
+                            .size(16.0)
+                            .strong()
+                            .color(theme.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::Close,
+                            theme.text,
+                            theme.accent,
+                        )
+                        .clicked()
+                        {
+                            close_picker = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let toggle_w = 96.0;
+                    let search_w = (ui.available_width() - toggle_w - 6.0).max(120.0);
+                    ui.add_sized(
+                        Vec2::new(search_w, 28.0),
+                        TextEdit::singleline(&mut self.font_search).hint_text("Search fonts..."),
+                    );
+                    let mono_active = self.font_filter_mono;
+                    if styled_button(
+                        ui,
+                        "Mono",
+                        Vec2::new(45.0, 28.0),
+                        filter_pill_style(mono_active, theme),
+                    )
+                    .clicked()
+                    {
+                        self.font_filter_mono = true;
+                    }
+                    if styled_button(
+                        ui,
+                        "All",
+                        Vec2::new(45.0, 28.0),
+                        filter_pill_style(!mono_active, theme),
+                    )
+                    .clicked()
+                    {
+                        self.font_filter_mono = false;
+                    }
+                });
+
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(theme.bg)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 120.0),
+                                Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("No matching system fonts found.")
+                                            .color(theme.muted),
+                                    );
+                                },
+                            );
+                        } else {
+                            let row_h = 26.0;
+                            let list_w = ui.available_width();
+                            ScrollArea::vertical()
+                                .id_salt("txtpad_font_picker_scroll")
+                                .max_height(260.0)
+                                .auto_shrink([false, false])
+                                .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                                    for idx in range {
+                                        let (family, path, is_mono) = &filtered[idx];
+                                        let selected = active_family
+                                            .is_some_and(|a| a.eq_ignore_ascii_case(family));
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(list_w, row_h),
+                                            Sense::click(),
+                                        );
+                                        if selected || resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(4),
+                                                if selected {
+                                                    theme.surface_alt
+                                                } else {
+                                                    theme.surface
+                                                },
+                                            );
+                                        }
+                                        if selected {
+                                            let cx = rect.min.x + 10.0;
+                                            let cy = rect.center().y;
+                                            let stroke = Stroke::new(1.6, theme.accent);
+                                            ui.painter().line_segment(
+                                                [
+                                                    Pos2::new(cx - 3.5, cy + 0.5),
+                                                    Pos2::new(cx - 1.0, cy + 3.0),
+                                                ],
+                                                stroke,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    Pos2::new(cx - 1.0, cy + 3.0),
+                                                    Pos2::new(cx + 4.0, cy - 3.0),
+                                                ],
+                                                stroke,
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            Pos2::new(rect.min.x + 22.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            family,
+                                            FontId::new(13.0, egui::FontFamily::Proportional),
+                                            theme.text,
+                                        );
+                                        if !filter_mono && *is_mono {
+                                            ui.painter().text(
+                                                Pos2::new(rect.max.x - 8.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                "Mono",
+                                                FontId::new(11.0, egui::FontFamily::Proportional),
+                                                theme.muted,
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            picked = Some((family.clone(), path.clone()));
+                                        }
+                                    }
+                                });
+                        }
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if self.settings.font_family.is_some()
+                        && styled_button(
+                            ui,
+                            "Use Preset",
+                            Vec2::new(92.0, 30.0),
+                            ModalButtonStyle {
+                                fill: Color32::TRANSPARENT,
+                                hover_fill: theme.surface_alt,
+                                text: theme.text,
+                                hover_text: theme.text,
+                                stroke: Stroke::new(1.0, theme.border),
+                                strong: false,
+                            },
+                        )
+                        .clicked()
+                    {
+                        reset_to_preset = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let primary_fg = contrast_text(theme.accent);
+                        if styled_button(
+                            ui,
+                            "Done",
+                            Vec2::new(78.0, 30.0),
+                            ModalButtonStyle {
+                                fill: theme.accent,
+                                hover_fill: theme.accent.linear_multiply(0.88),
+                                text: primary_fg,
+                                hover_text: primary_fg,
+                                stroke: Stroke::NONE,
+                                strong: true,
+                            },
+                        )
+                        .clicked()
+                        {
+                            close_picker = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some((family, path)) = picked {
+            self.settings.font_family = Some(family.clone());
+            self.apply_active_font(ctx, Some(&path));
+            self.flash_status(format!("Font: {family}"));
+        } else if reset_to_preset {
+            self.settings.font_family = None;
+            self.apply_active_font(ctx, None);
+        }
+        if close_picker || modal_resp.backdrop_response.clicked() {
+            self.show_font_picker = false;
         }
     }
 
@@ -1461,7 +1754,9 @@ impl eframe::App for TxtPadApp {
                 }
             });
 
-        if self.pending_lossy_save.is_some() {
+        if self.show_font_picker {
+            self.draw_font_picker_dialog(&ctx);
+        } else if self.pending_lossy_save.is_some() {
             self.draw_lossy_save_dialog(&ctx);
         } else {
             self.draw_close_dialog(&ctx);
@@ -1482,6 +1777,7 @@ struct MenuSnapshot<'a> {
     word_wrap: bool,
     show_line_numbers: bool,
     font_style: FontStyle,
+    font_family: Option<&'a str>,
     font_size: f32,
     zoom_factor: f32,
     line_gap: f32,
@@ -1689,18 +1985,33 @@ fn draw_menu(ui: &mut egui::Ui, s: MenuSnapshot<'_>, actions: &mut Vec<TopBarAct
 
     menu_separator(ui, MENU_WIDTH, theme);
 
-    let font_label = match s.font_style {
-        FontStyle::Mono => "Mono",
-        FontStyle::Sans => "Sans",
+    let font_label = if let Some(fam) = s.font_family {
+        truncate_title(fam, 14)
+    } else {
+        match s.font_style {
+            FontStyle::Mono => "Mono",
+            FontStyle::Sans => "Sans",
+            FontStyle::Serif => "Serif",
+        }
+        .to_owned()
     };
     let font_size_label = format!("{}px", s.font_size.round() as u32);
     let font_summary = format!("{font_label} {font_size_label}");
     draw_submenu_trigger(ui, MENU_WIDTH, "Font", &font_summary, theme, |ui| {
-        for (style, label) in [(FontStyle::Mono, "Monospace"), (FontStyle::Sans, "Sans")] {
-            if menu_toggle_row(ui, SUBMENU_WIDTH, s.font_style == style, label, theme) {
+        for (style, label) in [
+            (FontStyle::Mono, "Monospace"),
+            (FontStyle::Sans, "Sans"),
+            (FontStyle::Serif, "Serif"),
+        ] {
+            let selected = s.font_family.is_none() && s.font_style == style;
+            if menu_toggle_row(ui, SUBMENU_WIDTH, selected, label, theme) {
                 actions.push(TopBarAction::SetFontStyle(style));
                 ui.close();
             }
+        }
+        if menu_action_row(ui, SUBMENU_WIDTH, "Browse Fonts...", "", true, theme) {
+            actions.push(TopBarAction::OpenFontPicker);
+            ui.close();
         }
         menu_separator(ui, SUBMENU_WIDTH, theme);
         if menu_action_row(ui, SUBMENU_WIDTH, "Larger", "Ctrl+]", true, theme) {
@@ -1995,11 +2306,35 @@ fn format_line_gap(value: f32) -> String {
 
 struct ViewOptions {
     font_id: FontId,
+    font_rev: u64,
     line_gap: f32,
     scroll_lines: u32,
     word_wrap: bool,
     show_line_numbers: bool,
     theme: crate::themes::Theme,
+}
+
+fn filter_pill_style(active: bool, theme: crate::themes::Theme) -> ModalButtonStyle {
+    if active {
+        let fg = contrast_text(theme.accent);
+        ModalButtonStyle {
+            fill: theme.accent,
+            hover_fill: theme.accent.linear_multiply(0.9),
+            text: fg,
+            hover_text: fg,
+            stroke: Stroke::NONE,
+            strong: true,
+        }
+    } else {
+        ModalButtonStyle {
+            fill: theme.surface_alt,
+            hover_fill: theme.border,
+            text: theme.muted,
+            hover_text: theme.text,
+            stroke: Stroke::new(1.0, theme.border),
+            strong: false,
+        }
+    }
 }
 
 fn gutter_width(total_lines: usize, font_size: f32) -> f32 {
@@ -2048,6 +2383,7 @@ fn draw_text_edit_pane(
     cached: &mut CachedGalley,
 ) {
     let font_id = view.font_id.clone();
+    let font_rev = view.font_rev;
     let line_gap = view.line_gap;
     let scroll_lines = view.scroll_lines;
     let word_wrap = view.word_wrap;
@@ -2106,6 +2442,7 @@ fn draw_text_edit_pane(
                                     let wrap_bits = wrap_width.to_bits();
                                     let text = buffer.as_str();
                                     if let Some(existing) = &cached.galley
+                                        && cached.font_rev == font_rev
                                         && cached.wrap_width_bits == wrap_bits
                                         && cached.line_height_bits == line_height_bits
                                         && cached.color == text_color
@@ -2131,6 +2468,7 @@ fn draw_text_edit_pane(
                                     cached.line_height_bits = line_height_bits;
                                     cached.color = text_color;
                                     cached.font_id = layout_font.clone();
+                                    cached.font_rev = font_rev;
                                     cached.galley = Some(Arc::clone(&galley));
                                     galley
                                 };

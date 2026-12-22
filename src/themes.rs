@@ -1,6 +1,8 @@
 //! Built-in color themes and typography helpers for `txtpad`.
 
+use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -272,18 +274,123 @@ pub fn next_theme_key(current_key: &str) -> &'static str {
     THEMES[(idx + 1) % THEMES.len()].key
 }
 
-/// Return the `egui::FontId` used for document content.
-pub fn document_font_id(font_style: FontStyle, font_size: f32, zoom_factor: f32) -> FontId {
-    let size = effective_font_size(font_size, zoom_factor);
-    let family = match font_style {
-        FontStyle::Mono => FontFamily::Monospace,
-        FontStyle::Sans => FontFamily::Proportional,
-    };
-    FontId::new(size, family)
+/// Dedicated font family name used for the document viewport so UI chrome stays consistent.
+pub const DOC_FONT_FAMILY: &str = "Doc";
+
+/// An installed regular system font discovered lazily via `fc-list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemFontEntry {
+    /// Primary font family name (e.g. `"Fira Code"`).
+    pub family: String,
+    /// Path to the font file on disk.
+    pub path: PathBuf,
+    /// Whether this font is monospace.
+    pub is_mono: bool,
 }
 
-/// Resolve a font file path via `fc-match` (with zero hardcoded user paths).
-fn resolve_system_font(pattern: &str) -> Option<Vec<u8>> {
+/// Holds the base `FontDefinitions` (UI font + built-in fallbacks) so switching
+/// document fonts only reads the single selected `.ttf`/`.otf` file and swaps `"doc_font"`.
+#[derive(Clone)]
+pub struct FontManager {
+    base_fonts: FontDefinitions,
+}
+
+impl FontManager {
+    /// Initialize UI font (`Proportional`) and the single active document font (`Doc`) at startup.
+    /// Returns a warning string if a persisted `custom_family` could not be found.
+    pub fn init(
+        ctx: &egui::Context,
+        style: FontStyle,
+        custom_family: Option<&str>,
+    ) -> (Self, Option<String>) {
+        let mut base_fonts = FontDefinitions::default();
+        if let Some(sans_bytes) = resolve_font_bytes("sans:weight=regular") {
+            base_fonts.font_data.insert(
+                "sys_sans".to_owned(),
+                Arc::new(FontData::from_owned(sans_bytes)),
+            );
+            base_fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "sys_sans".to_owned());
+        }
+        let manager = Self { base_fonts };
+        let warning = manager.apply_doc_font(ctx, style, custom_family, None);
+        (manager, warning)
+    }
+
+    /// Replace only the document viewport font (`Doc`) without re-reading the UI font
+    /// or accumulating previous font binaries in memory.
+    pub fn apply_doc_font(
+        &self,
+        ctx: &egui::Context,
+        style: FontStyle,
+        custom_family: Option<&str>,
+        known_path: Option<&Path>,
+    ) -> Option<String> {
+        let mut fonts = self.base_fonts.clone();
+        let mut warning = None;
+        let mut is_mono_fallback = style == FontStyle::Mono;
+
+        let loaded = if let Some(path) = known_path {
+            fs::read(path).ok().map(|b| (b, true))
+        } else if let Some(family) = custom_family {
+            match resolve_exact_family_bytes(family) {
+                Some(bytes) => {
+                    is_mono_fallback = family_looks_mono(family);
+                    Some((bytes, true))
+                }
+                None => {
+                    warning = Some(format!("Font \"{family}\" not found; using preset"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let doc_bytes = loaded.map(|(b, _)| b).or_else(|| match style {
+            FontStyle::Mono => resolve_font_bytes("monospace:weight=regular"),
+            FontStyle::Sans => None, // Reuse already-loaded sys_sans in base_fonts.
+            FontStyle::Serif => resolve_font_bytes("serif:weight=regular"),
+        });
+
+        let mut doc_chain = Vec::new();
+        if let Some(bytes) = doc_bytes {
+            fonts
+                .font_data
+                .insert("doc_font".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            doc_chain.push("doc_font".to_owned());
+        }
+
+        let fallback_family = if is_mono_fallback {
+            FontFamily::Monospace
+        } else {
+            FontFamily::Proportional
+        };
+        if let Some(fallback) = fonts.families.get(&fallback_family) {
+            for name in fallback {
+                if !doc_chain.contains(name) {
+                    doc_chain.push(name.clone());
+                }
+            }
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name(Arc::from(DOC_FONT_FAMILY)), doc_chain);
+        ctx.set_fonts(fonts);
+        warning
+    }
+}
+
+/// Return the `egui::FontId` used for document content.
+pub fn document_font_id(font_size: f32, zoom_factor: f32) -> FontId {
+    let size = effective_font_size(font_size, zoom_factor);
+    FontId::new(size, FontFamily::Name(Arc::from(DOC_FONT_FAMILY)))
+}
+
+fn resolve_font_bytes(pattern: &str) -> Option<Vec<u8>> {
     let output = Command::new("fc-match")
         .args(["-f", "%{file}", pattern])
         .output()
@@ -299,42 +406,116 @@ fn resolve_system_font(pattern: &str) -> Option<Vec<u8>> {
     fs::read(trimmed).ok()
 }
 
-/// Install the system default monospace and sans-serif fonts so text matches
-/// native desktop editors (e.g. Noto Sans Mono / Noto Sans on KDE), keeping
-/// `egui`'s built-in fonts as fallbacks.
-pub fn install_system_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let mut changed = false;
+fn resolve_exact_family_bytes(requested_family: &str) -> Option<Vec<u8>> {
+    let pattern = format!("{requested_family}:weight=regular");
+    let output = Command::new("fc-match")
+        .args(["-f", "%{family}\t%{file}", &pattern])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8(output.stdout).ok()?;
+    let (families, path) = line.trim().split_once('\t')?;
+    let wanted = requested_family.trim().to_ascii_lowercase();
+    let matched = families
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case(&wanted));
+    if !matched || path.trim().is_empty() {
+        return None;
+    }
+    fs::read(path.trim()).ok()
+}
 
-    if let Some(mono_bytes) = resolve_system_font("monospace:weight=regular") {
-        fonts.font_data.insert(
-            "sys_mono".to_owned(),
-            Arc::new(FontData::from_owned(mono_bytes)),
-        );
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "sys_mono".to_owned());
-        changed = true;
+fn family_looks_mono(family: &str) -> bool {
+    let lower = family.to_ascii_lowercase();
+    lower.contains("mono") || lower.contains("code") || lower.contains("hack")
+}
+
+fn style_rank(family_raw: &str, style_raw: &str, path: &str) -> Option<u8> {
+    let lower_path = path.to_ascii_lowercase();
+    if !(lower_path.ends_with(".ttf") || lower_path.ends_with(".otf")) {
+        return None;
+    }
+    let has_subfamily_alias = family_raw.contains(',');
+    let primary_style = style_raw.split(',').next().unwrap_or("").trim();
+    let style_lc = primary_style.to_ascii_lowercase();
+    let is_plain_regular = matches!(style_lc.as_str(), "regular" | "book" | "normal" | "roman");
+    if !is_plain_regular {
+        return None;
+    }
+    let is_variable = lower_path.contains("[wght]");
+    match (has_subfamily_alias, is_variable, style_lc == "regular") {
+        (false, false, true) => Some(0),
+        (false, false, false) => Some(1),
+        (false, true, _) => Some(2),
+        (true, false, true) => Some(3),
+        _ => None,
+    }
+}
+
+/// Parse tab-delimited `fc-list` output into sorted, deduplicated regular font entries.
+pub fn parse_fc_list_output(raw: &str) -> Vec<SystemFontEntry> {
+    let mut best: HashMap<String, (u8, SystemFontEntry)> = HashMap::new();
+
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let (Some(family_raw), Some(file_raw), Some(style_raw)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let spacing = parts.next().unwrap_or("").trim();
+        let file = file_raw.trim();
+        let Some(rank) = style_rank(family_raw.trim(), style_raw.trim(), file) else {
+            continue;
+        };
+        let family = family_raw.split(',').next().unwrap_or("").trim();
+        if family.is_empty() {
+            continue;
+        }
+        let key = family.to_ascii_lowercase();
+        let is_mono = spacing == "100" || spacing == "90" || family_looks_mono(family);
+        let replace = best
+            .get(&key)
+            .is_none_or(|(prev_rank, _)| rank < *prev_rank);
+        if replace {
+            best.insert(
+                key,
+                (
+                    rank,
+                    SystemFontEntry {
+                        family: family.to_owned(),
+                        path: PathBuf::from(file),
+                        is_mono,
+                    },
+                ),
+            );
+        }
     }
 
-    if let Some(sans_bytes) = resolve_system_font("sans:weight=regular") {
-        fonts.font_data.insert(
-            "sys_sans".to_owned(),
-            Arc::new(FontData::from_owned(sans_bytes)),
-        );
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "sys_sans".to_owned());
-        changed = true;
-    }
+    let mut entries: Vec<SystemFontEntry> = best.into_values().map(|(_, e)| e).collect();
+    entries.sort_by(|a, b| {
+        a.family
+            .to_ascii_lowercase()
+            .cmp(&b.family.to_ascii_lowercase())
+    });
+    entries
+}
 
-    if changed {
-        ctx.set_fonts(fonts);
+/// Lazily discover installed regular fonts via `fc-list` (never called on startup).
+pub fn discover_system_fonts() -> Vec<SystemFontEntry> {
+    let Ok(output) = Command::new("fc-list")
+        .args([":", "-f", "%{family}\t%{file}\t%{style}\t%{spacing}\n"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
     }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_fc_list_output(&raw)
 }
 
 /// Apply theme visuals and crisp UI font sizing to the `egui::Context`.
@@ -383,5 +564,26 @@ mod tests {
         assert_eq!(effective_font_size(4.0, 0.5), MIN_EFFECTIVE_FONT_SIZE);
         assert_eq!(effective_font_size(40.0, 3.0), MAX_EFFECTIVE_FONT_SIZE);
         assert_eq!(effective_font_size(14.0, 1.5), 21.0);
+    }
+
+    #[test]
+    fn parse_fc_list_deduplicates_and_prefers_static_regular() {
+        let sample = "\
+Source Code Pro,Source Code Pro ExtraLight\t/f/SCP-ExtraLight.otf\tExtraLight,Regular\t100\n\
+Source Code Pro\t/f/SCP-Regular.otf\tRegular\t100\n\
+Source Code Pro\t/f/SCP-Bold.otf\tBold\t100\n\
+Noto Serif,Noto Serif Condensed Black\t/f/NS-CondBlack.ttf\tCondensed Black,Regular\t\n\
+Noto Serif\t/f/NS-Regular.ttf\tRegular\t\n\
+Noto Sans Mono\t/f/NSM-Regular.ttf\tRegular\t\n\
+Some CJK\t/f/CJK.ttc\tRegular\t100\n";
+        let entries = parse_fc_list_output(sample);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].family, "Noto Sans Mono");
+        assert!(entries[0].is_mono);
+        assert_eq!(entries[1].family, "Noto Serif");
+        assert!(!entries[1].is_mono);
+        assert_eq!(entries[2].family, "Source Code Pro");
+        assert_eq!(entries[2].path, PathBuf::from("/f/SCP-Regular.otf"));
+        assert!(entries[2].is_mono);
     }
 }

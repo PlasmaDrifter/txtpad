@@ -51,6 +51,8 @@ pub enum FontStyle {
     Mono,
     /// Proportional sans-serif font for prose.
     Sans,
+    /// Serif font for long-form reading.
+    Serif,
 }
 
 /// Persisted user preferences.
@@ -59,8 +61,10 @@ pub enum FontStyle {
 pub struct Settings {
     /// Active theme key from `themes::THEMES`.
     pub theme: String,
-    /// Document font family.
+    /// Document font family preset (used when `font_family` is `None`).
     pub font_style: FontStyle,
+    /// Optional explicit system font family selected from the font picker.
+    pub font_family: Option<String>,
     /// Base document font size before zoom.
     pub font_size: f32,
     /// Document zoom factor.
@@ -86,6 +90,7 @@ impl Default for Settings {
         Self {
             theme: "dark".to_owned(),
             font_style: FontStyle::Mono,
+            font_family: None,
             font_size: DEFAULT_FONT_SIZE,
             zoom_factor: 1.0,
             line_gap: DEFAULT_LINE_GAP,
@@ -105,6 +110,11 @@ impl Settings {
         if !THEMES.iter().any(|t| t.key == self.theme) {
             self.theme = "dark".to_owned();
         }
+        self.font_family = self
+            .font_family
+            .take()
+            .map(|f| f.trim().to_owned())
+            .filter(|f| !f.is_empty());
         if !self.font_size.is_finite() {
             self.font_size = DEFAULT_FONT_SIZE;
         }
@@ -258,6 +268,7 @@ mod tests {
         let missing = env::temp_dir().join("txtpad_nonexistent_settings_test.json");
         let s = load_settings(Some(&missing));
         assert_eq!(s.theme, "dark");
+        assert_eq!(s.font_family, None);
         assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
         assert!(s.word_wrap);
         assert!(!s.show_line_numbers);
@@ -267,6 +278,7 @@ mod tests {
     fn normalize_clamps_and_sanitizes() {
         let mut s = Settings {
             theme: "unknown_theme".to_owned(),
+            font_family: Some("   ".to_owned()),
             font_size: f32::NAN,
             zoom_factor: 9.0,
             line_gap: 0.2,
@@ -277,6 +289,7 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.theme, "dark");
+        assert_eq!(s.font_family, None);
         assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(s.zoom_factor, MAX_ZOOM);
         assert_eq!(s.line_gap, MIN_LINE_GAP);
@@ -291,7 +304,8 @@ mod tests {
         let path = dir.join("settings.json");
         let input = Settings {
             theme: "nord".to_owned(),
-            font_style: FontStyle::Sans,
+            font_style: FontStyle::Serif,
+            font_family: Some("Fira Code".to_owned()),
             font_size: 16.0,
             zoom_factor: 1.25,
             line_gap: 1.5,
