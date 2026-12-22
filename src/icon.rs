@@ -1,4 +1,4 @@
-//! Runtime theme-matched app icon generator for `txtpad` (`03-pad-sheet` vector design).
+//! Runtime theme-matched app icon generator for `txtpad` (standalone folded-sheet design).
 
 use eframe::egui::{Color32, IconData};
 
@@ -48,18 +48,6 @@ impl RgbaF {
     }
 }
 
-fn sdf_rounded_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
-    let cx = (x0 + x1) * 0.5;
-    let cy = (y0 + y1) * 0.5;
-    let hx = (x1 - x0) * 0.5 - r;
-    let hy = (y1 - y0) * 0.5 - r;
-    let dx = (px - cx).abs() - hx;
-    let dy = (py - cy).abs() - hy;
-    let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-    let inside = dx.max(dy).min(0.0);
-    outside + inside - r
-}
-
 fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let vx = bx - ax;
     let vy = by - ay;
@@ -77,49 +65,36 @@ fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 }
 
 fn point_in_sheet(px: f32, py: f32) -> bool {
-    if !(58.0..=190.0).contains(&px) || !(56.0..=208.0).contains(&py) {
+    if !(44.0..=212.0).contains(&px) || !(22.0..=234.0).contains(&py) {
         return false;
     }
-    // Cut top-right corner fold: line through (152, 56) and (190, 94).
-    !(px > 152.0 && py < 94.0 && (px - 152.0) > (py - 56.0))
+    // Cut top-right corner fold: line through (158, 22) and (212, 76).
+    !(px > 158.0 && py < 76.0 && (px - 158.0) > (py - 22.0))
 }
 
 fn point_in_fold(px: f32, py: f32) -> bool {
-    (152.0..=190.0).contains(&px) && (56.0..=94.0).contains(&py) && (px - 152.0) <= (py - 56.0)
+    (158.0..=212.0).contains(&px) && (22.0..=76.0).contains(&py) && (px - 158.0) <= (py - 22.0)
 }
 
 fn sample_pad_sheet(x: f32, y: f32, theme: Theme) -> RgbaF {
     let mut col = RgbaF::TRANSPARENT;
 
-    // Outer rounded badge.
-    let badge_d = sdf_rounded_rect(x, y, 20.0, 20.0, 236.0, 236.0, 44.0);
-    if badge_d <= 4.0 {
-        if badge_d <= 0.0 {
-            col = RgbaF::from_color(theme.bg, 1.0).blend_over(col);
-        }
-        if badge_d.abs() <= 4.0 {
-            col = RgbaF::from_color(theme.border, 1.0).blend_over(col);
-        }
-        if badge_d.abs() <= 2.2 {
-            col = RgbaF::from_color(theme.accent, 0.38).blend_over(col);
-        }
-    }
-
-    // Inner sheet fill & outline.
+    // Inner sheet fill (no outer background tile).
     if point_in_sheet(x, y) {
         col = RgbaF::from_color(theme.surface, 1.0).blend_over(col);
     }
 
+    // Crisp sheet outline.
     let edge_dist = [
-        sdf_segment(x, y, 58.0, 56.0, 152.0, 56.0),
-        sdf_segment(x, y, 152.0, 56.0, 190.0, 94.0),
-        sdf_segment(x, y, 190.0, 94.0, 190.0, 208.0),
-        sdf_segment(x, y, 190.0, 208.0, 58.0, 208.0),
-        sdf_segment(x, y, 58.0, 208.0, 58.0, 56.0),
+        sdf_segment(x, y, 44.0, 22.0, 158.0, 22.0),
+        sdf_segment(x, y, 158.0, 22.0, 212.0, 76.0),
+        sdf_segment(x, y, 212.0, 76.0, 212.0, 234.0),
+        sdf_segment(x, y, 212.0, 234.0, 44.0, 234.0),
+        sdf_segment(x, y, 44.0, 234.0, 44.0, 22.0),
     ]
     .into_iter()
     .fold(f32::INFINITY, f32::min);
-    if edge_dist <= 5.0 {
+    if edge_dist <= 7.0 {
         col = RgbaF::from_color(theme.text, 1.0).blend_over(col);
     }
 
@@ -129,13 +104,13 @@ fn sample_pad_sheet(x: f32, y: f32, theme: Theme) -> RgbaF {
     }
 
     // Three ruled lines (top accent, middle text, bottom muted).
-    if sdf_segment(x, y, 84.0, 120.0, 150.0, 120.0) <= 6.0 {
+    if sdf_segment(x, y, 76.0, 108.0, 156.0, 108.0) <= 7.0 {
         col = RgbaF::from_color(theme.accent, 1.0).blend_over(col);
     }
-    if sdf_segment(x, y, 84.0, 148.0, 164.0, 148.0) <= 5.0 {
+    if sdf_segment(x, y, 76.0, 146.0, 178.0, 146.0) <= 6.0 {
         col = RgbaF::from_color(theme.text, 1.0).blend_over(col);
     }
-    if sdf_segment(x, y, 84.0, 174.0, 138.0, 174.0) <= 5.0 {
+    if sdf_segment(x, y, 76.0, 182.0, 144.0, 182.0) <= 6.0 {
         col = RgbaF::from_color(theme.muted, 1.0).blend_over(col);
     }
 
@@ -204,9 +179,10 @@ mod tests {
         assert_eq!(icon.width, 64);
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
-        // Corner pixel outside rounded rect should stay transparent.
+        // Area outside the sheet stays transparent (no background tile).
         assert_eq!(icon.rgba[3], 0);
-        // Center pixel should be opaque.
+        assert_eq!(icon.rgba[(32 * 64 + 4) * 4 + 3], 0);
+        // Center pixel inside the sheet is opaque.
         let center_alpha = icon.rgba[(32 * 64 + 32) * 4 + 3];
         assert_eq!(center_alpha, 255);
     }
