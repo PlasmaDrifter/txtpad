@@ -7,18 +7,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, Key, Layout, Margin, Modifiers,
     MouseWheelUnit, Pos2, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, Vec2, ViewportCommand,
+    TextEdit, TextFormat, Vec2, ViewportCommand,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::document::{Document, format_byte_size};
 use crate::icon::theme_icon_data;
 use crate::settings::{
-    DEFAULT_FONT_SIZE, FontStyle, MAX_FONT_SIZE, MAX_ZOOM, MIN_FONT_SIZE, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, MIN_ZOOM, Settings, save_settings,
+    DEFAULT_FONT_SIZE, FontStyle, MAX_FONT_SIZE, MAX_LINE_GAP, MAX_ZOOM, MIN_FONT_SIZE,
+    MIN_LINE_GAP, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MIN_ZOOM, Settings, save_settings,
 };
 use crate::themes::{THEMES, apply_theme, document_font_id, get_theme, next_theme_key};
 
@@ -123,6 +124,8 @@ enum TopBarAction {
     ToggleWrap,
     ToggleLineNumbers,
     SetFontStyle(FontStyle),
+    SetLineGap(f32),
+    AdjustLineGap(f32),
     SetTheme(&'static str),
     AdjustZoom(f32),
     ResetZoom,
@@ -666,6 +669,19 @@ impl TxtPadApp {
                 self.settings.font_style = style;
                 self.schedule_settings_save();
             }
+            TopBarAction::SetLineGap(gap) => {
+                self.settings.line_gap =
+                    (gap.clamp(MIN_LINE_GAP, MAX_LINE_GAP) * 100.0).round() / 100.0;
+                self.schedule_settings_save();
+            }
+            TopBarAction::AdjustLineGap(delta) => {
+                let next = ((self.settings.line_gap + delta).clamp(MIN_LINE_GAP, MAX_LINE_GAP)
+                    * 100.0)
+                    .round()
+                    / 100.0;
+                self.settings.line_gap = next;
+                self.schedule_settings_save();
+            }
             TopBarAction::SetTheme(key) => self.set_theme(key),
             TopBarAction::AdjustZoom(delta) => self.adjust_zoom(delta),
             TopBarAction::ResetZoom => self.reset_zoom(),
@@ -698,6 +714,7 @@ impl TxtPadApp {
         let font_style = self.settings.font_style;
         let font_size = self.settings.font_size;
         let zoom_factor = self.settings.zoom_factor;
+        let line_gap = self.settings.line_gap;
         let theme_key = self.settings.theme.clone();
 
         egui::Panel::top("txtpad_top_bar")
@@ -777,6 +794,7 @@ impl TxtPadApp {
                                     font_style,
                                     font_size,
                                     zoom_factor,
+                                    line_gap,
                                     theme_key: &theme_key,
                                     theme,
                                 },
@@ -1071,6 +1089,7 @@ impl TxtPadApp {
         );
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
+        let line_gap = self.settings.line_gap;
 
         let Some(doc) = self.tabs.get_mut(self.active_tab) else {
             return;
@@ -1078,9 +1097,17 @@ impl TxtPadApp {
 
         if doc.use_virtualized_view() {
             doc.ensure_line_index();
-            draw_virtualized_reader(ui, doc, font_id, show_line_numbers, theme);
+            draw_virtualized_reader(ui, doc, font_id, line_gap, show_line_numbers, theme);
         } else {
-            draw_text_edit_pane(ui, doc, font_id, word_wrap, show_line_numbers, theme);
+            draw_text_edit_pane(
+                ui,
+                doc,
+                font_id,
+                line_gap,
+                word_wrap,
+                show_line_numbers,
+                theme,
+            );
         }
     }
 
@@ -1330,6 +1357,7 @@ struct MenuSnapshot<'a> {
     font_style: FontStyle,
     font_size: f32,
     zoom_factor: f32,
+    line_gap: f32,
     theme_key: &'a str,
     theme: crate::themes::Theme,
 }
@@ -1571,6 +1599,31 @@ fn draw_menu(ui: &mut egui::Ui, s: MenuSnapshot<'_>, actions: &mut Vec<TopBarAct
         }
     });
 
+    let line_gap_label = format_line_gap(s.line_gap);
+    draw_submenu_trigger(ui, MENU_WIDTH, "Line Gap", &line_gap_label, theme, |ui| {
+        for (value, label) in [
+            (1.10, "Tight (1.1x)"),
+            (1.25, "Normal (1.25x)"),
+            (1.50, "Relaxed (1.5x)"),
+            (1.80, "Loose (1.8x)"),
+        ] {
+            let selected = (s.line_gap - value).abs() < 0.01;
+            if menu_toggle_row(ui, SUBMENU_WIDTH, selected, label, theme) {
+                actions.push(TopBarAction::SetLineGap(value));
+                ui.close();
+            }
+        }
+        menu_separator(ui, SUBMENU_WIDTH, theme);
+        if menu_action_row(ui, SUBMENU_WIDTH, "Increase", "+0.1", true, theme) {
+            actions.push(TopBarAction::AdjustLineGap(0.1));
+            ui.close();
+        }
+        if menu_action_row(ui, SUBMENU_WIDTH, "Decrease", "-0.1", true, theme) {
+            actions.push(TopBarAction::AdjustLineGap(-0.1));
+            ui.close();
+        }
+    });
+
     let active_theme_label = get_theme(s.theme_key).label;
     draw_submenu_trigger(ui, MENU_WIDTH, "Theme", active_theme_label, theme, |ui| {
         for t in THEMES {
@@ -1755,10 +1808,20 @@ fn window_control_button(
     response
 }
 
+fn format_line_gap(value: f32) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    if ((rounded * 10.0) - (rounded * 10.0).round()).abs() < 0.01 {
+        format!("{rounded:.1}x")
+    } else {
+        format!("{rounded:.2}x")
+    }
+}
+
 fn draw_text_edit_pane(
     ui: &mut egui::Ui,
     doc: &mut Document,
     font_id: FontId,
+    line_gap: f32,
     word_wrap: bool,
     show_line_numbers: bool,
     theme: crate::themes::Theme,
@@ -1806,6 +1869,23 @@ fn draw_text_edit_pane(
                     })
                     .show(ui, |ui| {
                         let editor_id = egui::Id::unique(("txtpad_editor", doc.id));
+                        let line_height_px = (font_id.size * line_gap).max(font_id.size);
+                        let layout_font = font_id.clone();
+                        let text_color = theme.text;
+                        let mut layouter =
+                            |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                                let mut job = LayoutJob::single_section(
+                                    buffer.as_str().to_owned(),
+                                    TextFormat {
+                                        font_id: layout_font.clone(),
+                                        color: text_color,
+                                        line_height: Some(line_height_px),
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap.max_width = wrap_width;
+                                ui.fonts_mut(|f| f.layout_job(job))
+                            };
                         let output = if doc.editing {
                             let widget = TextEdit::multiline(&mut doc.content)
                                 .id(editor_id)
@@ -1814,7 +1894,8 @@ fn draw_text_edit_pane(
                                 .background_color(theme.bg)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(if word_wrap { text_width } else { f32::INFINITY })
-                                .desired_rows(20);
+                                .desired_rows(20)
+                                .layouter(&mut layouter);
                             widget.show(ui)
                         } else {
                             let mut readonly = doc.content.as_str();
@@ -1825,7 +1906,8 @@ fn draw_text_edit_pane(
                                 .background_color(theme.bg)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(if word_wrap { text_width } else { f32::INFINITY })
-                                .desired_rows(20);
+                                .desired_rows(20)
+                                .layouter(&mut layouter);
                             widget.show(ui)
                         };
 
@@ -1879,13 +1961,12 @@ fn draw_virtualized_reader(
     ui: &mut egui::Ui,
     doc: &Document,
     font_id: FontId,
+    line_gap: f32,
     show_line_numbers: bool,
     theme: crate::themes::Theme,
 ) {
     let total_rows = doc.line_starts.len();
-    let row_height = ui
-        .fonts_mut(|f| f.row_height(&font_id))
-        .max(font_id.size * 1.25);
+    let row_height = (font_id.size * line_gap).max(font_id.size);
     let gutter_width = if show_line_numbers {
         let digits = total_rows.max(1).to_string().len().max(2) as f32;
         (digits * font_id.size * 0.62 + 16.0).max(36.0)

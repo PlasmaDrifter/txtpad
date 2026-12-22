@@ -17,6 +17,12 @@ pub const MIN_FONT_SIZE: f32 = 8.0;
 pub const MAX_FONT_SIZE: f32 = 36.0;
 /// Default base font size in logical pixels.
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+/// Minimum line-height multiplier.
+pub const MIN_LINE_GAP: f32 = 1.0;
+/// Maximum line-height multiplier.
+pub const MAX_LINE_GAP: f32 = 2.5;
+/// Default line-height multiplier.
+pub const DEFAULT_LINE_GAP: f32 = 1.25;
 /// Minimum zoom multiplier.
 pub const MIN_ZOOM: f32 = 0.5;
 /// Maximum zoom multiplier.
@@ -53,6 +59,8 @@ pub struct Settings {
     pub font_size: f32,
     /// Document zoom factor.
     pub zoom_factor: f32,
+    /// Line-height multiplier controlling vertical gap between lines.
+    pub line_gap: f32,
     /// Wrap long lines at the viewport width.
     pub word_wrap: bool,
     /// Show line numbers beside the text.
@@ -72,6 +80,7 @@ impl Default for Settings {
             font_style: FontStyle::Mono,
             font_size: DEFAULT_FONT_SIZE,
             zoom_factor: 1.0,
+            line_gap: DEFAULT_LINE_GAP,
             word_wrap: true,
             show_line_numbers: false,
             window_width: DEFAULT_WINDOW_WIDTH,
@@ -96,6 +105,11 @@ impl Settings {
             self.zoom_factor = 1.0;
         }
         self.zoom_factor = (self.zoom_factor.clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0;
+
+        if !self.line_gap.is_finite() {
+            self.line_gap = DEFAULT_LINE_GAP;
+        }
+        self.line_gap = (self.line_gap.clamp(MIN_LINE_GAP, MAX_LINE_GAP) * 100.0).round() / 100.0;
 
         if !self.window_width.is_finite() {
             self.window_width = DEFAULT_WINDOW_WIDTH;
@@ -221,6 +235,7 @@ mod tests {
             theme: "unknown_theme".to_owned(),
             font_size: f32::NAN,
             zoom_factor: 9.0,
+            line_gap: 0.2,
             window_width: 100.0,
             window_height: f32::INFINITY,
             ..Settings::default()
@@ -229,6 +244,7 @@ mod tests {
         assert_eq!(s.theme, "dark");
         assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(s.zoom_factor, MAX_ZOOM);
+        assert_eq!(s.line_gap, MIN_LINE_GAP);
         assert_eq!(s.window_width, MIN_WINDOW_WIDTH);
         assert_eq!(s.window_height, DEFAULT_WINDOW_HEIGHT);
     }
@@ -242,6 +258,7 @@ mod tests {
             font_style: FontStyle::Sans,
             font_size: 16.0,
             zoom_factor: 1.25,
+            line_gap: 1.5,
             word_wrap: false,
             show_line_numbers: true,
             window_width: 1024.0,
