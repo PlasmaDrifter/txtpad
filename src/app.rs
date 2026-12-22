@@ -113,6 +113,16 @@ enum PendingCloseAction {
 struct PendingLossySave {
     tab_id: u64,
     save_as: bool,
+    resume_quit: bool,
+}
+
+struct CachedGalley {
+    text: String,
+    wrap_width_bits: u32,
+    font_id: FontId,
+    line_height_bits: u32,
+    color: Color32,
+    galley: Option<Arc<egui::Galley>>,
 }
 
 enum TopBarAction {
@@ -156,6 +166,8 @@ pub struct TxtPadApp {
     watch_rx: Option<Receiver<PathBuf>>,
     watched_dirs: HashSet<PathBuf>,
     last_saves: HashMap<PathBuf, Instant>,
+    galley_cache: HashMap<u64, CachedGalley>,
+    last_line_scroll_speed: f32,
     maximized: bool,
     fullscreen: bool,
     theme_dirty: bool,
@@ -168,6 +180,7 @@ impl TxtPadApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         settings: Settings,
+        settings_warning: Option<String>,
         initial_files: Vec<PathBuf>,
     ) -> Self {
         let wheel_zoom_bridge = Arc::new(Mutex::new(WheelZoomBridge::default()));
@@ -194,6 +207,8 @@ impl TxtPadApp {
             watch_rx: Some(watch_rx),
             watched_dirs: HashSet::new(),
             last_saves: HashMap::new(),
+            galley_cache: HashMap::new(),
+            last_line_scroll_speed: 0.0,
             maximized: false,
             fullscreen: false,
             theme_dirty: false,
@@ -201,6 +216,9 @@ impl TxtPadApp {
             wheel_zoom_bridge,
         };
 
+        if let Some(warning) = settings_warning {
+            app.flash_status(warning);
+        }
         for path in initial_files {
             if let Err(err) = app.open_path(path) {
                 app.flash_status(format!("{err:#}"));
@@ -236,21 +254,34 @@ impl TxtPadApp {
         }
     }
 
-    fn watch_document_parent(&mut self, path: &Path) {
-        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    fn sync_watched_dirs(&mut self) {
+        let Some(watcher) = self.watcher.as_mut() else {
             return;
         };
-        if self.watched_dirs.contains(parent) {
-            return;
+        let desired: HashSet<PathBuf> = self
+            .tabs
+            .iter()
+            .filter_map(|doc| doc.watch_dir().map(Path::to_path_buf))
+            .collect();
+
+        let to_remove: Vec<PathBuf> = self.watched_dirs.difference(&desired).cloned().collect();
+        for dir in to_remove {
+            let _ = watcher.unwatch(&dir);
+            self.watched_dirs.remove(&dir);
         }
-        if let Some(watcher) = self.watcher.as_mut()
-            && watcher.watch(parent, RecursiveMode::NonRecursive).is_ok()
-        {
-            self.watched_dirs.insert(parent.to_path_buf());
+
+        for dir in desired {
+            if !self.watched_dirs.contains(&dir)
+                && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+            {
+                self.watched_dirs.insert(dir);
+            }
         }
     }
 
     fn poll_file_watcher(&mut self) {
+        self.last_saves
+            .retain(|_, at| at.elapsed() < WATCH_SELF_SAVE_DEBOUNCE);
         let Some(rx) = &self.watch_rx else {
             return;
         };
@@ -316,13 +347,13 @@ impl TxtPadApp {
         }
         let id = self.alloc_doc_id();
         let doc = Document::from_path(id, path.clone())?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.settings.last_dir = Some(parent.to_path_buf());
             self.schedule_settings_save();
         }
-        self.watch_document_parent(&path);
         self.tabs.push(doc);
         self.active_tab = self.tabs.len() - 1;
+        self.sync_watched_dirs();
         Ok(())
     }
 
@@ -352,15 +383,19 @@ impl TxtPadApp {
             return false;
         };
         let tab_id = doc.id;
-        self.request_save_tab(tab_id, save_as)
+        self.request_save_tab(tab_id, save_as, false)
     }
 
-    fn request_save_tab(&mut self, tab_id: u64, save_as: bool) -> bool {
+    fn request_save_tab(&mut self, tab_id: u64, save_as: bool, resume_quit: bool) -> bool {
         let Some(idx) = self.tab_index_by_id(tab_id) else {
             return false;
         };
         if self.tabs[idx].lossy_utf8 && !save_as {
-            self.pending_lossy_save = Some(PendingLossySave { tab_id, save_as });
+            self.pending_lossy_save = Some(PendingLossySave {
+                tab_id,
+                save_as,
+                resume_quit,
+            });
             return false;
         }
         self.perform_save_tab(idx, save_as)
@@ -405,12 +440,25 @@ impl TxtPadApp {
                 if let Some(canon) = self.tabs[idx].canonical_path.clone() {
                     self.last_saves.insert(canon, now);
                 }
-                if let Some(parent) = target.parent() {
+                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
                     self.settings.last_dir = Some(parent.to_path_buf());
                     self.schedule_settings_save();
                 }
-                self.watch_document_parent(&target);
-                let title = self.tabs[idx].title().to_owned();
+                let saved_id = self.tabs[idx].id;
+                let saved_canon = self.tabs[idx].canonical_path.clone();
+                let dup_indices =
+                    find_duplicate_tabs(&self.tabs, saved_id, &target, saved_canon.as_deref());
+                for dup_idx in dup_indices.into_iter().rev() {
+                    self.remove_tab_at(dup_idx);
+                }
+                if let Some(new_idx) = self.tab_index_by_id(saved_id) {
+                    self.active_tab = new_idx;
+                }
+                self.sync_watched_dirs();
+                let title = self
+                    .tab_index_by_id(saved_id)
+                    .map(|i| self.tabs[i].title().to_owned())
+                    .unwrap_or_else(|| "file".to_owned());
                 self.flash_status(format!("Saved {title}"));
                 true
             }
@@ -461,8 +509,10 @@ impl TxtPadApp {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        self.galley_cache.remove(&removed.id);
         self.active_tab = adjusted_active_tab(self.active_tab, idx, self.tabs.len());
+        self.sync_watched_dirs();
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
@@ -513,7 +563,40 @@ impl TxtPadApp {
         self.schedule_settings_save();
     }
 
+    fn continue_save_all_and_quit(&mut self, ctx: &egui::Context) {
+        let dirty_ids: Vec<u64> = self.tabs.iter().filter(|t| t.dirty).map(|t| t.id).collect();
+        for id in dirty_ids {
+            if !self.request_save_tab(id, false, true) {
+                return;
+            }
+        }
+        self.pending_close = None;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
+        let modal_open = self.pending_close.is_some() || self.pending_lossy_save.is_some();
+
+        // Drain wheel zoom events so buffered steps don't fire when a modal closes.
+        let zoom_steps = self
+            .wheel_zoom_bridge
+            .lock()
+            .ok()
+            .map(|mut b| std::mem::take(&mut b.pending_steps))
+            .unwrap_or(0);
+
+        if modal_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                if self.pending_lossy_save.is_some() {
+                    self.pending_lossy_save = None;
+                } else {
+                    self.pending_close = None;
+                }
+            }
+            return;
+        }
+
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let mut last_err = None;
         for file in dropped {
@@ -528,26 +611,12 @@ impl TxtPadApp {
             self.flash_status(msg);
         }
 
-        let zoom_steps = self
-            .wheel_zoom_bridge
-            .lock()
-            .ok()
-            .map(|mut b| std::mem::take(&mut b.pending_steps))
-            .unwrap_or(0);
         if zoom_steps != 0 {
             self.adjust_zoom(zoom_steps as f32 * 0.1);
         }
 
         if ctx.input(|i| i.modifiers.alt && i.pointer.primary_pressed()) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-
-        if self.pending_close.is_some() || self.pending_lossy_save.is_some() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.pending_close = None;
-                self.pending_lossy_save = None;
-            }
-            return;
         }
 
         let cmd = Modifiers::COMMAND;
@@ -567,10 +636,10 @@ impl TxtPadApp {
         if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::C)) {
             self.copy_all_active(ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::W))
-            && let Some(doc) = self.tabs.get(self.active_tab)
-        {
-            self.request_close_tab(doc.id);
+        if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::W)) {
+            if let Some(doc) = self.tabs.get(self.active_tab) {
+                self.request_close_tab(doc.id);
+            }
         } else if ctx.input_mut(|i| i.consume_key(cmd, Key::W) || i.consume_key(cmd, Key::Q)) {
             self.request_quit(ctx);
         }
@@ -768,7 +837,7 @@ impl TxtPadApp {
                             theme.text,
                             theme.accent,
                         )
-                        .on_hover_text("Close (Ctrl+Q)")
+                        .on_hover_text("Close (Ctrl+W)")
                         .clicked()
                         {
                             actions.push(TopBarAction::RequestQuit);
@@ -880,10 +949,14 @@ impl TxtPadApp {
 
     fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
         let theme = *get_theme(&self.settings.theme);
-        if let Some((_, at)) = &self.status_msg
-            && at.elapsed() >= STATUS_FLASH_DURATION
-        {
-            self.status_msg = None;
+        if let Some((_, at)) = &self.status_msg {
+            let elapsed = at.elapsed();
+            if elapsed >= STATUS_FLASH_DURATION {
+                self.status_msg = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(STATUS_FLASH_DURATION - elapsed);
+            }
         }
         let flash = self.status_msg.as_ref().map(|(m, _)| m.clone());
         let info = self.tabs.get_mut(self.active_tab).map(|doc| {
@@ -980,10 +1053,10 @@ impl TxtPadApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = btn_gap;
                         let primary_fg = contrast_text(theme.accent);
-                        if empty_action_button(
+                        if styled_button(
                             ui,
                             "New Tab",
-                            btn_w,
+                            Vec2::new(btn_w, 34.0),
                             ModalButtonStyle {
                                 fill: theme.accent,
                                 hover_fill: theme.accent.linear_multiply(0.88),
@@ -997,10 +1070,10 @@ impl TxtPadApp {
                         {
                             new_clicked = true;
                         }
-                        if empty_action_button(
+                        if styled_button(
                             ui,
                             "Open File",
-                            btn_w,
+                            Vec2::new(btn_w, 34.0),
                             ModalButtonStyle {
                                 fill: theme.surface,
                                 hover_fill: theme.surface_alt,
@@ -1110,10 +1183,14 @@ impl TxtPadApp {
         let scroll_lines = self.settings.scroll_lines;
 
         let line_height_px = (font_id.size * line_gap).max(font_id.size);
-        ui.ctx().options_mut(|o| {
-            // 3 lines as baseline when wheel_scroll_multiplier = scroll_lines / 3.0.
-            o.input_options.line_scroll_speed = line_height_px * 3.0;
-        });
+        let target_scroll_speed = line_height_px * 3.0;
+        if (target_scroll_speed - self.last_line_scroll_speed).abs() > 0.01 {
+            self.last_line_scroll_speed = target_scroll_speed;
+            ui.ctx().options_mut(|o| {
+                // 3 lines as baseline when wheel_scroll_multiplier = scroll_lines / 3.0.
+                o.input_options.line_scroll_speed = target_scroll_speed;
+            });
+        }
 
         let Some(doc) = self.tabs.get_mut(self.active_tab) else {
             return;
@@ -1132,7 +1209,18 @@ impl TxtPadApp {
             doc.ensure_line_index();
             draw_virtualized_reader(ui, doc, &view);
         } else {
-            draw_text_edit_pane(ui, doc, &view);
+            let cached = self
+                .galley_cache
+                .entry(doc.id)
+                .or_insert_with(|| CachedGalley {
+                    text: String::new(),
+                    wrap_width_bits: 0,
+                    font_id: FontId::default(),
+                    line_height_bits: 0,
+                    color: Color32::TRANSPARENT,
+                    galley: None,
+                });
+            draw_text_edit_pane(ui, doc, &view, cached);
         }
     }
 
@@ -1210,7 +1298,7 @@ impl TxtPadApp {
         match choice {
             Some(ModalChoice::Primary) => match action {
                 PendingCloseAction::CloseTab(tab_id) => {
-                    if self.request_save_tab(tab_id, false) {
+                    if self.request_save_tab(tab_id, false, false) {
                         self.pending_close = None;
                         if let Some(idx) = self.tab_index_by_id(tab_id) {
                             self.remove_tab_at(idx);
@@ -1218,20 +1306,7 @@ impl TxtPadApp {
                     }
                 }
                 PendingCloseAction::Quit => {
-                    let dirty_ids: Vec<u64> =
-                        self.tabs.iter().filter(|t| t.dirty).map(|t| t.id).collect();
-                    let mut all_saved = true;
-                    for id in dirty_ids {
-                        if !self.request_save_tab(id, false) {
-                            all_saved = false;
-                            break;
-                        }
-                    }
-                    if all_saved {
-                        self.pending_close = None;
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
+                    self.continue_save_all_and_quit(ctx);
                 }
             },
             Some(ModalChoice::Alternate) => {
@@ -1277,14 +1352,34 @@ impl TxtPadApp {
         match choice {
             Some(ModalChoice::Primary) => {
                 self.pending_lossy_save = None;
-                if let Some(idx) = self.tab_index_by_id(pending.tab_id) {
-                    self.perform_save_tab(idx, pending.save_as);
+                let saved = self
+                    .tab_index_by_id(pending.tab_id)
+                    .is_some_and(|idx| self.perform_save_tab(idx, pending.save_as));
+                if saved && pending.resume_quit {
+                    self.continue_save_all_and_quit(ctx);
+                } else if saved
+                    && matches!(self.pending_close, Some(PendingCloseAction::CloseTab(id)) if id == pending.tab_id)
+                {
+                    self.pending_close = None;
+                    if let Some(idx) = self.tab_index_by_id(pending.tab_id) {
+                        self.remove_tab_at(idx);
+                    }
                 }
             }
             Some(ModalChoice::Alternate) => {
                 self.pending_lossy_save = None;
-                if let Some(idx) = self.tab_index_by_id(pending.tab_id) {
-                    self.perform_save_tab(idx, true);
+                let saved = self
+                    .tab_index_by_id(pending.tab_id)
+                    .is_some_and(|idx| self.perform_save_tab(idx, true));
+                if saved && pending.resume_quit {
+                    self.continue_save_all_and_quit(ctx);
+                } else if saved
+                    && matches!(self.pending_close, Some(PendingCloseAction::CloseTab(id)) if id == pending.tab_id)
+                {
+                    self.pending_close = None;
+                    if let Some(idx) = self.tab_index_by_id(pending.tab_id) {
+                        self.remove_tab_at(idx);
+                    }
                 }
             }
             Some(ModalChoice::Cancel) => {
@@ -1343,9 +1438,12 @@ impl eframe::App for TxtPadApp {
             && rect.height() >= MIN_WINDOW_HEIGHT
             && !self.maximized
             && !self.fullscreen
+            && ((rect.width() - self.settings.window_width).abs() >= 1.0
+                || (rect.height() - self.settings.window_height).abs() >= 1.0)
         {
             self.settings.window_width = rect.width();
             self.settings.window_height = rect.height();
+            self.schedule_settings_save();
         }
 
         let theme = *get_theme(&self.settings.theme);
@@ -1363,8 +1461,11 @@ impl eframe::App for TxtPadApp {
                 }
             });
 
-        self.draw_close_dialog(&ctx);
-        self.draw_lossy_save_dialog(&ctx);
+        if self.pending_lossy_save.is_some() {
+            self.draw_lossy_save_dialog(&ctx);
+        } else {
+            self.draw_close_dialog(&ctx);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1800,7 +1901,10 @@ fn draw_tab_item(
         stroke,
     );
 
-    (response, close_resp.clicked())
+    (
+        response,
+        close_resp.clicked() || close_resp.middle_clicked(),
+    )
 }
 
 fn truncate_title(title: &str, max_chars: usize) -> String {
@@ -1898,123 +2002,195 @@ struct ViewOptions {
     theme: crate::themes::Theme,
 }
 
-fn draw_text_edit_pane(ui: &mut egui::Ui, doc: &mut Document, view: &ViewOptions) {
+fn gutter_width(total_lines: usize, font_size: f32) -> f32 {
+    let digits = total_lines.max(1).to_string().len().max(2) as f32;
+    (digits * font_size * 0.62 + 16.0).max(36.0)
+}
+
+fn find_duplicate_tabs(
+    tabs: &[Document],
+    saved_id: u64,
+    target: &Path,
+    target_canon: Option<&Path>,
+) -> Vec<usize> {
+    tabs.iter()
+        .enumerate()
+        .filter(|(_, doc)| doc.id != saved_id && doc.matches_path(target, target_canon))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn show_text_edit<'a>(
+    ui: &mut egui::Ui,
+    text: &'a mut dyn egui::TextBuffer,
+    editor_id: egui::Id,
+    font_id: FontId,
+    theme: crate::themes::Theme,
+    desired_width: f32,
+    layouter: &'a mut dyn FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<egui::Galley>,
+) -> egui::text_edit::TextEditOutput {
+    TextEdit::multiline(text)
+        .id(editor_id)
+        .font(font_id)
+        .text_color(theme.text)
+        .background_color(theme.bg)
+        .frame(egui::Frame::NONE)
+        .desired_width(desired_width)
+        .desired_rows(20)
+        .layouter(layouter)
+        .show(ui)
+}
+
+fn draw_text_edit_pane(
+    ui: &mut egui::Ui,
+    doc: &mut Document,
+    view: &ViewOptions,
+    cached: &mut CachedGalley,
+) {
     let font_id = view.font_id.clone();
     let line_gap = view.line_gap;
     let scroll_lines = view.scroll_lines;
     let word_wrap = view.word_wrap;
     let show_line_numbers = view.show_line_numbers;
     let theme = view.theme;
-    let scroll_axes = if word_wrap {
-        [false, true]
-    } else {
-        [true, true]
-    };
     let scroll_scale = scroll_lines as f32 / 3.0;
-    ScrollArea::new(scroll_axes)
-        .id_salt(("txtpad_edit_scroll", doc.id))
+
+    // Outer vertical scroll keeps the line-number gutter pinned horizontally
+    // while vertically scrolling in lockstep with the text.
+    ScrollArea::vertical()
+        .id_salt(("txtpad_edit_vscroll", doc.id))
         .auto_shrink([false, false])
         .wheel_scroll_multiplier(Vec2::new(1.0, scroll_scale))
         .show(ui, |ui| {
-            let gutter_width = if show_line_numbers {
-                let lines = doc.line_count().max(1);
-                let digits = lines.to_string().len().max(2) as f32;
-                (digits * font_id.size * 0.62 + 16.0).max(36.0)
+            let g_width = if show_line_numbers {
+                gutter_width(doc.line_count(), font_id.size)
             } else {
                 0.0
             };
 
             let avail_height = ui.available_height();
-            let text_width = (ui.available_width() - gutter_width - 20.0).max(120.0);
+            let text_width = (ui.available_width() - g_width - 20.0).max(120.0);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
                 let gutter_rect = if show_line_numbers {
                     Some(
-                        ui.allocate_space(Vec2::new(gutter_width, avail_height.max(1.0)))
+                        ui.allocate_space(Vec2::new(g_width, avail_height.max(1.0)))
                             .1,
                     )
                 } else {
                     None
                 };
 
-                let mut text_edit_rect = None;
+                let doc_id = doc.id;
                 let mut row_markers: Vec<(f32, usize)> = Vec::new();
-                let frame_resp = egui::Frame::new()
-                    .inner_margin(Margin {
-                        left: 10,
-                        right: 10,
-                        top: 8,
-                        bottom: 12,
-                    })
-                    .show(ui, |ui| {
-                        let editor_id = egui::Id::unique(("txtpad_editor", doc.id));
-                        let line_height_px = (font_id.size * line_gap).max(font_id.size);
-                        let layout_font = font_id.clone();
-                        let text_color = theme.text;
-                        let mut layouter =
-                            |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-                                let mut job = LayoutJob::single_section(
-                                    buffer.as_str().to_owned(),
-                                    TextFormat {
-                                        font_id: layout_font.clone(),
-                                        color: text_color,
-                                        line_height: Some(line_height_px),
-                                        ..Default::default()
-                                    },
-                                );
-                                job.wrap.max_width = wrap_width;
-                                ui.fonts_mut(|f| f.layout_job(job))
+                let line_height_px = (font_id.size * line_gap).max(font_id.size);
+                let line_height_bits = line_height_px.to_bits();
+                let layout_font = font_id.clone();
+                let text_color = theme.text;
+                let desired_width = if word_wrap { text_width } else { f32::INFINITY };
+
+                let mut render_editor = |ui: &mut egui::Ui| {
+                    let frame_resp = egui::Frame::new()
+                        .inner_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 8,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            let editor_id = egui::Id::unique(("txtpad_editor", doc_id));
+                            let mut layouter =
+                                |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                                    let wrap_bits = wrap_width.to_bits();
+                                    let text = buffer.as_str();
+                                    if let Some(existing) = &cached.galley
+                                        && cached.wrap_width_bits == wrap_bits
+                                        && cached.line_height_bits == line_height_bits
+                                        && cached.color == text_color
+                                        && cached.font_id == layout_font
+                                        && cached.text == text
+                                    {
+                                        return Arc::clone(existing);
+                                    }
+                                    let mut job = LayoutJob::single_section(
+                                        text.to_owned(),
+                                        TextFormat {
+                                            font_id: layout_font.clone(),
+                                            color: text_color,
+                                            line_height: Some(line_height_px),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.wrap.max_width = wrap_width;
+                                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                    cached.text.clear();
+                                    cached.text.push_str(text);
+                                    cached.wrap_width_bits = wrap_bits;
+                                    cached.line_height_bits = line_height_bits;
+                                    cached.color = text_color;
+                                    cached.font_id = layout_font.clone();
+                                    cached.galley = Some(Arc::clone(&galley));
+                                    galley
+                                };
+
+                            let output = if doc.editing {
+                                show_text_edit(
+                                    ui,
+                                    &mut doc.content,
+                                    editor_id,
+                                    font_id.clone(),
+                                    theme,
+                                    desired_width,
+                                    &mut layouter,
+                                )
+                            } else {
+                                let mut readonly = doc.content.as_str();
+                                show_text_edit(
+                                    ui,
+                                    &mut readonly,
+                                    editor_id,
+                                    font_id.clone(),
+                                    theme,
+                                    desired_width,
+                                    &mut layouter,
+                                )
                             };
-                        let output = if doc.editing {
-                            let widget = TextEdit::multiline(&mut doc.content)
-                                .id(editor_id)
-                                .font(font_id.clone())
-                                .text_color(theme.text)
-                                .background_color(theme.bg)
-                                .frame(egui::Frame::NONE)
-                                .desired_width(if word_wrap { text_width } else { f32::INFINITY })
-                                .desired_rows(20)
-                                .layouter(&mut layouter);
-                            widget.show(ui)
-                        } else {
-                            let mut readonly = doc.content.as_str();
-                            let widget = TextEdit::multiline(&mut readonly)
-                                .id(editor_id)
-                                .font(font_id.clone())
-                                .text_color(theme.text)
-                                .background_color(theme.bg)
-                                .frame(egui::Frame::NONE)
-                                .desired_width(if word_wrap { text_width } else { f32::INFINITY })
-                                .desired_rows(20)
-                                .layouter(&mut layouter);
-                            widget.show(ui)
-                        };
 
-                        if doc.editing && output.response.changed() {
-                            doc.mark_edited();
-                        }
-                        if show_line_numbers {
-                            text_edit_rect = Some(output.text_clip_rect);
-                            let origin_y = output.galley_pos.y;
-                            let mut line_no = 1usize;
-                            let mut next_is_line_start = true;
-                            for row in &output.galley.rows {
-                                if next_is_line_start {
-                                    row_markers.push((origin_y + row.rect().center().y, line_no));
-                                    line_no += 1;
-                                }
-                                next_is_line_start = row.ends_with_newline;
+                            if doc.editing && output.response.changed() {
+                                doc.mark_edited();
                             }
-                        }
-                    });
+                            if show_line_numbers {
+                                let origin_y = output.galley_pos.y;
+                                let mut line_no = 1usize;
+                                let mut next_is_line_start = true;
+                                for row in &output.galley.rows {
+                                    if next_is_line_start {
+                                        row_markers
+                                            .push((origin_y + row.rect().center().y, line_no));
+                                        line_no += 1;
+                                    }
+                                    next_is_line_start = row.ends_with_newline;
+                                }
+                            }
+                        });
+                    frame_resp.response.rect.max.y
+                };
 
-                if let (Some(g_rect), Some(_clip)) = (gutter_rect, text_edit_rect) {
-                    let full_gutter = Rect::from_min_max(
-                        g_rect.min,
-                        Pos2::new(g_rect.max.x, frame_resp.response.rect.max.y),
-                    );
+                let content_bottom = if word_wrap {
+                    render_editor(ui)
+                } else {
+                    ScrollArea::horizontal()
+                        .id_salt(("txtpad_edit_hscroll", doc_id))
+                        .auto_shrink([false, false])
+                        .show(ui, render_editor)
+                        .inner
+                };
+
+                if let Some(g_rect) = gutter_rect {
+                    let full_gutter =
+                        Rect::from_min_max(g_rect.min, Pos2::new(g_rect.max.x, content_bottom));
                     ui.painter().rect_filled(full_gutter, 0.0, theme.bg);
                     ui.painter().line_segment(
                         [
@@ -2046,9 +2222,8 @@ fn draw_virtualized_reader(ui: &mut egui::Ui, doc: &Document, view: &ViewOptions
     let theme = view.theme;
     let total_rows = doc.line_starts.len();
     let row_height = (font_id.size * line_gap).max(font_id.size);
-    let gutter_width = if show_line_numbers {
-        let digits = total_rows.max(1).to_string().len().max(2) as f32;
-        (digits * font_id.size * 0.62 + 16.0).max(36.0)
+    let g_width = if show_line_numbers {
+        gutter_width(total_rows, font_id.size)
     } else {
         0.0
     };
@@ -2066,10 +2241,8 @@ fn draw_virtualized_reader(ui: &mut egui::Ui, doc: &Document, view: &ViewOptions
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if show_line_numbers {
-                        let (num_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(gutter_width, row_height),
-                            Sense::hover(),
-                        );
+                        let (num_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(g_width, row_height), Sense::hover());
                         ui.painter().line_segment(
                             [
                                 Pos2::new(num_rect.max.x - 1.0, num_rect.min.y),
@@ -2125,20 +2298,22 @@ struct ModalButtonStyle {
     strong: bool,
 }
 
-fn modal_button(ui: &mut egui::Ui, label: &str, style: ModalButtonStyle) -> egui::Response {
+fn styled_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    style: ModalButtonStyle,
+) -> egui::Response {
     let font = FontId::new(13.0, egui::FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), style.text);
-    let width = (galley.size().x + 24.0).max(74.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let (bg, fg, border) = if hovered {
-        (
-            style.hover_fill,
-            style.hover_text,
-            Stroke::new(1.0, style.hover_fill),
-        )
+        let hover_border = if style.stroke == Stroke::NONE {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, style.hover_fill)
+        };
+        (style.hover_fill, style.hover_text, hover_border)
     } else {
         (style.fill, style.text, style.stroke)
     };
@@ -2149,7 +2324,7 @@ fn modal_button(ui: &mut egui::Ui, label: &str, style: ModalButtonStyle) -> egui
         .text(center, Align2::CENTER_CENTER, label, font.clone(), fg);
     if style.strong {
         ui.painter().text(
-            Pos2::new(center.x + 0.4, center.y),
+            Pos2::new(center.x + 0.35, center.y),
             Align2::CENTER_CENTER,
             label,
             font,
@@ -2157,6 +2332,15 @@ fn modal_button(ui: &mut egui::Ui, label: &str, style: ModalButtonStyle) -> egui
         );
     }
     resp
+}
+
+fn modal_button(ui: &mut egui::Ui, label: &str, style: ModalButtonStyle) -> egui::Response {
+    let font = FontId::new(13.0, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, style.text);
+    let width = (galley.size().x + 24.0).max(74.0);
+    styled_button(ui, label, Vec2::new(width, 30.0), style)
 }
 
 struct ModalSpec<'a> {
@@ -2389,45 +2573,6 @@ fn draw_empty_page_icon(ui: &mut egui::Ui, theme: crate::themes::Theme) {
     }
 }
 
-fn empty_action_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    width: f32,
-    style: ModalButtonStyle,
-) -> egui::Response {
-    let font = FontId::new(13.0, egui::FontFamily::Proportional);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-    let hovered = resp.hovered();
-    let (bg, fg, border) = if hovered {
-        (
-            style.hover_fill,
-            style.hover_text,
-            if style.stroke == Stroke::NONE {
-                Stroke::NONE
-            } else {
-                Stroke::new(1.0, style.hover_fill)
-            },
-        )
-    } else {
-        (style.fill, style.text, style.stroke)
-    };
-    ui.painter()
-        .rect(rect, CornerRadius::same(6), bg, border, StrokeKind::Inside);
-    let center = rect.center();
-    ui.painter()
-        .text(center, Align2::CENTER_CENTER, label, font.clone(), fg);
-    if style.strong {
-        ui.painter().text(
-            Pos2::new(center.x + 0.35, center.y),
-            Align2::CENTER_CENTER,
-            label,
-            font,
-            fg,
-        );
-    }
-    resp
-}
-
 fn draw_shortcut_grid(ui: &mut egui::Ui, theme: crate::themes::Theme) {
     let rows = [
         ("Ctrl+N", "New tab", "Ctrl+O", "Open file"),
@@ -2537,6 +2682,7 @@ fn adjusted_active_tab(active: usize, removed: usize, new_len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     #[test]
     fn edge_resize_detects_corners_and_edges() {
@@ -2575,6 +2721,36 @@ mod tests {
         let truncated = truncate_title(long, 15);
         assert!(truncated.ends_with("..."));
         assert_eq!(truncated.chars().count(), 15);
+    }
+
+    #[test]
+    fn format_line_gap_formats_decimals() {
+        assert_eq!(format_line_gap(1.1), "1.1x");
+        assert_eq!(format_line_gap(1.25), "1.25x");
+        assert_eq!(format_line_gap(1.5), "1.5x");
+        assert_eq!(format_line_gap(1.8), "1.8x");
+    }
+
+    #[test]
+    fn find_duplicate_tabs_matches_target_excluding_saved_id() {
+        let dir = env::temp_dir().join(format!("txtpad_dup_tabs_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("shared.txt");
+        fs::write(&file, "x").expect("write file");
+        let canon = fs::canonicalize(&file).ok();
+
+        let doc_a = Document::from_path(1, file.clone()).expect("load doc_a");
+        let doc_b = Document::from_path(2, file.clone()).expect("load doc_b");
+        let doc_c = Document::new_untitled(3, 1);
+        let tabs = vec![doc_a, doc_b, doc_c];
+
+        assert_eq!(
+            find_duplicate_tabs(&tabs, 2, &file, canon.as_deref()),
+            vec![0]
+        );
+        assert!(find_duplicate_tabs(&tabs, 99, Path::new("/missing"), None).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

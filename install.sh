@@ -45,8 +45,12 @@ echo "Installing binary, icon, and desktop entry..."
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$ICONS_DIR"
 install -m 755 "$SCRIPT_DIR/target/release/txtpad" "$BIN_DIR/txtpad"
 cp "$SCRIPT_DIR/assets/txtpad.svg" "$ICONS_DIR/txtpad.svg"
-sed "s|^Exec=.*|Exec=$BIN_DIR/txtpad %F|" \
-    "$SCRIPT_DIR/txtpad.desktop" > "$APPS_DIR/txtpad.desktop"
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        Exec=*) printf 'Exec=%s %%F\n' "$BIN_DIR/txtpad" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < "$SCRIPT_DIR/txtpad.desktop" > "$APPS_DIR/txtpad.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true

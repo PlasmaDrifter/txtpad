@@ -8,7 +8,7 @@ A fast, frameless, tabbed plain-text viewer and editor written in Rust with [`ef
 
 - **Frameless Window**: No OS titlebar (`with_decorations(false)`), with an integrated top tab bar, draggable empty header space, double-click to maximize/restore, 8-edge resize zones, `Alt + Left-Drag` window movement, and `F11` fullscreen.
 - **Tabs**: Open multiple files via CLI arguments, `Ctrl+O` multi-select, or drag-and-drop. Includes canonical-path deduplication, middle-click or `x` to close, horizontal tab scrolling, dirty-state dot indicators, and `Ctrl+Tab` / `Ctrl+1..9` navigation.
-- **Editable from Launch**: Normal files (`<= 512 KB`) open directly in edit mode with undo/redo, word wrap toggle, optional line numbers, atomic saves (`Ctrl+S` / `Ctrl+Shift+S`), and unsaved-change modal prompts on tab close and quit.
+- **Editable from Launch**: Normal files (`<= 512 KB`) open directly in edit mode with undo/redo, word wrap toggle, optional pinned line numbers, configurable `Line Gap` (`1.0x`–`2.5x`) and `Scroll` lines per wheel click (`1`–`25`), atomic saves (`Ctrl+S` / `Ctrl+Shift+S`), and unsaved-change modal prompts on tab close and quit.
 - **Large-File Virtualized View**: Files larger than `512 KB` open in a virtualized read-only `ScrollArea::show_rows` renderer for fast scrolling, with an inline banner to opt into editing when needed.
 - **10 Built-In Themes & Dynamic App Icon**: `Dark`, `Midnight`, `Nord`, `Dracula`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Solarized Dark`, `Light`, and `Sepia`. Switching themes (`Ctrl+T` or `Menu -> Theme`) immediately updates both the UI and the runtime window/taskbar icon (`pad-sheet` vector design generated from the active theme palette).
 - **External File Watching**: Uses `notify` to auto-reload clean tabs when modified on disk and displays a non-blocking banner (`Reload from disk` / `Keep local`) when a tab has unsaved edits.
@@ -51,7 +51,7 @@ TXTPAD_WAYLAND=1 txtpad path/to/file.txt
 
 ### Quick Install Script
 
-Builds the release binary, installs `txtpad` to `~/.local/bin/txtpad`, installs the SVG icon and `.desktop` menu entry (`Utilities`), and optionally sets it as the default `text/plain` handler:
+Builds the release binary, installs `txtpad` to `~/.local/bin/txtpad`, installs the SVG icon and `.desktop` menu entry (`Utilities`), sets it as the default handler for `text/plain`, `text/x-log`, `text/x-readme`, and `application/x-zerosize`, and refreshes desktop/KDE caches:
 
 ```bash
 git clone https://github.com/PlasmaDrifter/txtpad.git
@@ -59,7 +59,7 @@ cd txtpad
 ./install.sh
 ```
 
-Skip changing your default `text/plain` association with:
+Skip changing your default plain-text MIME associations with:
 
 ```bash
 ./install.sh --no-default

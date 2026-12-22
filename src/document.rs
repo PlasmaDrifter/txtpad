@@ -168,6 +168,13 @@ impl Document {
         Ok(())
     }
 
+    /// Returns the parent directory to watch for external edits, preferring the
+    /// canonical target path so symlinks and bare relative paths are watched correctly.
+    pub fn watch_dir(&self) -> Option<&Path> {
+        let target = self.canonical_path.as_deref().or(self.path.as_deref())?;
+        target.parent().filter(|p| !p.as_os_str().is_empty())
+    }
+
     /// Returns whether this tab matches `candidate` via canonical path or literal path.
     pub fn matches_path(&self, candidate: &Path, candidate_canon: Option<&Path>) -> bool {
         if let (Some(a), Some(b)) = (self.canonical_path.as_deref(), candidate_canon) {
@@ -268,5 +275,45 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(2048), "2.0 KB");
         assert_eq!(format_byte_size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn from_path_sets_canonical_watch_dir_and_large_threshold() {
+        let dir = env::temp_dir().join(format!("txtpad_from_path_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let small = dir.join("small.txt");
+        fs::write(&small, "hello\nworld").expect("write small file");
+        let doc = Document::from_path(1, small.clone()).expect("load small");
+        assert!(doc.editing);
+        assert!(!doc.use_virtualized_view());
+        assert_eq!(doc.watch_dir(), fs::canonicalize(&dir).ok().as_deref());
+
+        let large = dir.join("large.txt");
+        fs::write(&large, vec![b'a'; LARGE_FILE_BYTES + 1]).expect("write large file");
+        let large_doc = Document::from_path(2, large).expect("load large");
+        assert!(!large_doc.editing);
+        assert!(large_doc.use_virtualized_view());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_dir_follows_symlink_target_parent() {
+        let root = env::temp_dir().join(format!("txtpad_sym_watch_{}", std::process::id()));
+        let dir_a = root.join("target_dir");
+        let dir_b = root.join("link_dir");
+        fs::create_dir_all(&dir_a).expect("create target_dir");
+        fs::create_dir_all(&dir_b).expect("create link_dir");
+        let real_file = dir_a.join("note.txt");
+        fs::write(&real_file, "abc").expect("write real file");
+        let link = dir_b.join("note_link");
+        std::os::unix::fs::symlink(&real_file, &link).expect("create symlink");
+
+        let doc = Document::from_path(1, link).expect("load symlink");
+        assert_eq!(doc.watch_dir(), fs::canonicalize(&dir_a).ok().as_deref());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -38,9 +38,27 @@ rm -f "$APPS_DIR/txtpad.desktop"
 rm -f "$ICONS_DIR/txtpad.svg"
 
 MIMEAPPS="$CONFIG_HOME/mimeapps.list"
-if [ -f "$MIMEAPPS" ] && grep -q "txtpad.desktop" "$MIMEAPPS"; then
+if [ -f "$MIMEAPPS" ] && grep -q "txtpad\.desktop" "$MIMEAPPS"; then
     tmp_mime="$(mktemp)"
-    grep -v "txtpad\.desktop" "$MIMEAPPS" > "$tmp_mime" || true
+    awk '
+        /^[^\[].*=.*txtpad\.desktop/ {
+            idx = index($0, "=")
+            key = substr($0, 1, idx)
+            val = substr($0, idx + 1)
+            n = split(val, parts, ";")
+            out = ""
+            for (i = 1; i <= n; i++) {
+                if (parts[i] != "" && parts[i] != "txtpad.desktop") {
+                    out = out parts[i] ";"
+                }
+            }
+            if (out != "") {
+                print key out
+            }
+            next
+        }
+        { print }
+    ' "$MIMEAPPS" > "$tmp_mime"
     mv "$tmp_mime" "$MIMEAPPS"
 fi
 

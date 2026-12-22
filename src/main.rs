@@ -13,7 +13,7 @@ use anyhow::Context;
 use eframe::egui;
 
 use crate::app::TxtPadApp;
-use crate::settings::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, load_settings};
+use crate::settings::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, load_settings_checked};
 
 fn main() -> anyhow::Result<()> {
     // winit 0.30's Wayland backend does not implement file drag-and-drop (`DroppedFile`).
@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let initial_files: Vec<PathBuf> = env::args_os().skip(1).map(PathBuf::from).collect();
-    let settings = load_settings(None);
+    let (settings, settings_warning) = load_settings_checked(None);
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -45,7 +45,14 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "txtpad",
         native_options,
-        Box::new(move |cc| Ok(Box::new(TxtPadApp::new(cc, settings, initial_files)))),
+        Box::new(move |cc| {
+            Ok(Box::new(TxtPadApp::new(
+                cc,
+                settings,
+                settings_warning,
+                initial_files,
+            )))
+        }),
     )
     .map_err(|err| anyhow::anyhow!("eframe error: {err}"))
     .context("Failed to start txtpad")

@@ -150,28 +150,51 @@ pub fn default_settings_path() -> PathBuf {
 }
 
 /// Load settings from disk, falling back to defaults if missing or invalid.
-pub fn load_settings(path: Option<&Path>) -> Settings {
+/// When the file exists but fails to parse, returns a warning message and backs
+/// the unreadable file up to `.bak` so user edits are not silently lost.
+pub fn load_settings_checked(path: Option<&Path>) -> (Settings, Option<String>) {
     let target = path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_settings_path);
     let Ok(raw) = fs::read_to_string(&target) else {
-        return Settings::default();
+        return (Settings::default(), None);
     };
-    let Ok(mut parsed) = serde_json::from_str::<Settings>(&raw) else {
-        return Settings::default();
-    };
-    parsed.normalize();
-    parsed
+    match serde_json::from_str::<Settings>(&raw) {
+        Ok(mut parsed) => {
+            parsed.normalize();
+            (parsed, None)
+        }
+        Err(_) => {
+            let backup = target.with_extension("json.bak");
+            let warning = if fs::copy(&target, &backup).is_ok() {
+                "Invalid settings.json (backed up to .bak); using defaults".to_owned()
+            } else {
+                "Invalid settings.json; using defaults".to_owned()
+            };
+            (Settings::default(), Some(warning))
+        }
+    }
+}
+
+/// Load settings from disk, falling back to defaults if missing or invalid.
+#[cfg(test)]
+pub fn load_settings(path: Option<&Path>) -> Settings {
+    load_settings_checked(path).0
 }
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically write `bytes` to `target` via a same-directory temp file and rename.
 pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let dest = if target.is_symlink() {
-        fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf())
+    let dest = target.to_path_buf();
+    let is_symlink = fs::symlink_metadata(&dest)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let dest = if is_symlink {
+        fs::canonicalize(&dest)
+            .with_context(|| format!("Failed to resolve symlink target for {}", dest.display()))?
     } else {
-        target.to_path_buf()
+        dest
     };
     let parent = dest
         .parent()
@@ -283,5 +306,42 @@ mod tests {
         let loaded = load_settings(Some(&path));
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(loaded, input);
+    }
+
+    #[test]
+    fn malformed_settings_returns_warning_and_backs_up() {
+        let dir = env::temp_dir().join(format!("txtpad_bad_settings_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("settings.json");
+        fs::write(&path, "{ invalid json").expect("write malformed settings");
+
+        let (loaded, warning) = load_settings_checked(Some(&path));
+        assert!(warning.is_some());
+        assert_eq!(loaded, Settings::default());
+        let backup = path.with_extension("json.bak");
+        assert!(backup.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_rejects_dangling_symlink() {
+        let dir = env::temp_dir().join(format!("txtpad_dangling_sym_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let missing = dir.join("does_not_exist.txt");
+        let link = dir.join("broken_link.txt");
+        std::os::unix::fs::symlink(&missing, &link).expect("create symlink");
+
+        let res = atomic_write_file(&link, b"hello");
+        assert!(res.is_err());
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
